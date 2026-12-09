@@ -1,0 +1,193 @@
+{
+  "version": 1,
+  "roles": {
+    "business-analyst": {
+      "title": "Бизнес-аналитик",
+      "description": "Постановка бизнес-требований, сценарии, критерии приёмки, уточнение задачи и оформление документов Word",
+      "skills": [
+        "1c-business-analysis",
+        "1c-grill-requirements",
+        "1c-quick-lookup",
+        "1c-word-fill",
+        "1c-word-template-author",
+        "1c-user-docs",
+        "1c-caveman-brief"
+      ],
+      "rules": [
+        "README.md",
+        "mcp-routing.md"
+      ],
+      "mcp": [
+        "onec_lite"
+      ],
+      "cc1cSkills": false,
+      "cc_1c_skill_groups": []
+    },
+    "system-analyst": {
+      "title": "Системный аналитик",
+      "description": "GAP-анализ конфигурации (As-Is / To-Be), спецификация объектов/регистров/прав, моделирование метаданных, схемы и анализ влияния",
+      "skills": [
+        "1c-system-analysis",
+        "1c-impact-analysis",
+        "1c-grill-requirements",
+        "1c-data-model-design",
+        "1c-quick-lookup",
+        "1c-deep-dive",
+        "1c-archify",
+        "1c-layout-from-excel",
+        "1c-openspec-flow",
+        "1c-word-fill",
+        "1c-word-template-author",
+        "1c-user-docs",
+        "1c-caveman-brief"
+      ],
+      "rules": [
+        "README.md",
+        "mcp-routing.md",
+        "queries.md",
+        "access-rights-rls.md"
+      ],
+      "mcp": [
+        "onec_lite",
+        "onec_stand"
+      ],
+      "cc1cSkills": false,
+      "cc_1c_skill_groups": [
+        "inspect"
+      ]
+    },
+    "architect": {
+      "title": "Архитектор",
+      "description": "Проектирование модели данных и расширений CFE, технологическое ревью (PLAT/PERF/COMPAT), транзакции, блокировки, схемы и оценка рисков",
+      "skills": [
+        "1c-architecture-design",
+        "1c-data-model-design",
+        "1c-impact-analysis",
+        "1c-code-review",
+        "1c-review-lens",
+        "1c-quick-lookup",
+        "1c-deep-dive",
+        "1c-archify",
+        "1c-openspec-flow",
+        "1c-merge-vendor-update",
+        "1c-word-fill",
+        "1c-word-template-author",
+        "1c-caveman-brief"
+      ],
+      "rules": [
+        "README.md",
+        "mcp-routing.md",
+        "queries.md",
+        "transactions-and-locks.md",
+        "extensions-cfe.md",
+        "access-rights-rls.md"
+      ],
+      "mcp": [
+        "onec_lite",
+        "onec_bsl"
+      ],
+      "cc1cSkills": false,
+      "cc_1c_skill_groups": [
+        "inspect"
+      ]
+    },
+    "developer": {
+      "title": "Разработчик 1С",
+      "description": "Реализация задач, точечные правки, Хранилище 1С, правка XML через cc-1c-skills, проверка BSL, отладка и тесты",
+      "skills": [
+        "1c-implement-feature",
+        "1c-quick-fix",
+        "1c-repository-manage",
+        "1c-bsl-check-and-fix",
+        "1c-debug-and-diagnose",
+        "1c-write-tests",
+        "1c-self-review-and-docs",
+        "1c-review-lens",
+        "1c-layout-from-excel",
+        "1c-change-package",
+        "1c-merge-vendor-update",
+        "1c-openspec-flow",
+        "1c-data-model-design",
+        "1c-quick-lookup",
+        "1c-deep-dive",
+        "1c-archify",
+        "1c-user-docs",
+        "1c-caveman-brief"
+      ],
+      "rules": "all",
+      "mcp": [
+        "onec_lite",
+        "onec_bsl",
+        "onec_stand"
+      ],
+      "cc1cSkills": true,
+      "cc_1c_skill_groups": [
+        "inspect",
+        "author",
+        "db-ops",
+        "web-ops"
+      ]
+    },
+    "reviewer": {
+      "title": "Код-ревьюер",
+      "description": "Независимое ревью diff и 4-линзовая проверка: запросы, блокировки, перехваты CFE, права/RLS и тесты",
+      "skills": [
+        "1c-code-review",
+        "1c-review-lens",
+        "1c-bsl-check-and-fix",
+        "1c-impact-analysis",
+        "1c-quick-lookup",
+        "1c-deep-dive",
+        "1c-caveman-brief"
+      ],
+      "rules": [
+        "README.md",
+        "mcp-routing.md",
+        "bsl-style.md",
+        "queries.md",
+        "transactions-and-locks.md",
+        "managed-forms.md",
+        "extensions-cfe.md",
+        "access-rights-rls.md",
+        "testing.md"
+      ],
+      "mcp": [
+        "onec_lite",
+        "onec_bsl"
+      ],
+      "cc1cSkills": false,
+      "cc_1c_skill_groups": [
+        "inspect"
+      ]
+    },
+    "qa": {
+      "title": "QA / Тестировщик",
+      "description": "Тест-план, модульные тесты YAxUnit и BDD Vanessa, проверка переходов и RLS, диагностика дефектов на стенде",
+      "skills": [
+        "1c-qa-test-plan",
+        "1c-write-tests",
+        "1c-debug-and-diagnose",
+        "1c-quick-lookup",
+        "1c-deep-dive",
+        "1c-word-fill",
+        "1c-caveman-brief"
+      ],
+      "rules": [
+        "README.md",
+        "mcp-routing.md",
+        "testing.md",
+        "access-rights-rls.md"
+      ],
+      "mcp": [
+        "onec_lite",
+        "onec_stand"
+      ],
+      "cc1cSkills": false,
+      "cc_1c_skill_groups": [
+        "inspect",
+        "web-ops",
+        "db-ops"
+      ]
+    }
+  }
+}

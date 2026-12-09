@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+.build/
+*.1cd
+*.1CD
+.env
+.onec-ai.local.json
+deps.local.json
+dist/
+build/

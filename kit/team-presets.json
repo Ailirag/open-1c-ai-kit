@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "description": "Clean-room multi-agent squad templates for DeepSeek Harness (coordinatorMode + 2-step triage criteria)",
+  "presets": [
+    {
+      "id": "1c-feature-delivery",
+      "name": "Разработка фичи 1С (Оркестратор + Разработчик + Ревьюер + QA)",
+      "coordinatorMode": "orchestrator",
+      "requireTriage": true,
+      "triageCriteria": [
+        "Проверить формат исходников (XML/EDT) и наличие CFE-расширения",
+        "Оценить риск правки объектов на поддержке поставщика (ParentConfigurations.bin)",
+        "Определить необходимость стенда 1С и тестов"
+      ],
+      "roles": [
+        { "role": "architect", "title": "Архитектор-оркестратор", "stage": "lead-plan" },
+        { "role": "developer", "title": "Разработчик 1С", "stage": "implement" },
+        { "role": "reviewer", "title": "Код-ревьюер", "stage": "review", "gate": "lead" },
+        { "role": "qa", "title": "QA / Тестировщик", "stage": "verify", "gate": "lead" }
+      ]
+    },
+    {
+      "id": "1c-code-review-squad",
+      "name": "Строгий аудит diff и BSL (Приёмщик гейтов)",
+      "coordinatorMode": "gatekeeper",
+      "requireTriage": true,
+      "triageCriteria": [
+        "Проверить diff на запросы в цикле, блокировки, перехваты CFE и дубли UUID"
+      ],
+      "roles": [
+        { "role": "reviewer", "title": "Независимый ревьюер", "stage": "review", "gate": "lead" },
+        { "role": "qa", "title": "Проверка тестов и BSL", "stage": "verify" }
+      ]
+    },
+    {
+      "id": "1c-incident-triage",
+      "name": "Быстрый разбор инцидента 1С (без координатора)",
+      "coordinatorMode": "none",
+      "requireTriage": false,
+      "roles": [
+        { "role": "developer", "title": "Диагност 1С", "stage": "diagnose" }
+      ]
+    }
+  ]
+}

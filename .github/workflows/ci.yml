@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  hygiene-and-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: OSS hygiene & syntax check
+        run: python scripts/ci/check-oss-hygiene.py
+
+      - name: PowerShell AST syntax check
+        shell: pwsh
+        run: |
+          $files = @(
+            "scripts/install.ps1",
+            "bootstrap.ps1",
+            "adapters/dsh-plugin/scripts/repo-ops.ps1"
+          )
+          foreach ($f in $files) {
+            $full = (Resolve-Path $f).Path
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($full, [ref]$null, [ref]$errs) | Out-Null
+            if ($errs -and $errs.Count -gt 0) {
+              $msg = ($errs | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" }) -join "`n"
+              throw "PowerShell AST error in ${f}:`n${msg}"
+            }
+            Write-Host "AST OK: $f"
+          }
+
+      - name: Test onec-bsl-mcp
+        run: uv run --project mcp/onec-bsl-mcp pytest mcp/onec-bsl-mcp/tests
+
+      - name: Test onec-stand-mcp
+        run: uv run --project mcp/onec-stand-mcp pytest mcp/onec-stand-mcp/tests
+
+      - name: Test adapters
+        run: python -m pytest adapters/tests
+
+      - name: Test DSH UI plugin (all Node test suites)
+        shell: pwsh
+        run: |
+          $testFiles = Get-ChildItem -Path "adapters/dsh-plugin/test" -Filter "*.test.mjs" | Sort-Object Name | ForEach-Object { $_.FullName }
+          if (-not $testFiles) { throw "No *.test.mjs files found" }
+          node --test @testFiles
+
+      - name: DSH plugin 6-stage Pre-Publish Release Gate
+        run: node adapters/dsh-plugin/test/verify-plugin-release.mjs
+
+      - name: Skill & Rules Eval Suite
+        run: node scripts/ci/skill-eval.mjs

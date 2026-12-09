@@ -1,0 +1,29 @@
+[project]
+name = "onec-stand-mcp"
+version = "0.1.0"
+description = "Safe MCP server for 1C dev/test infobase queries and BSL execution via stand-exec.cfe (rollback=true by default)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "mcp>=1.9.0,<2",
+    "httpx>=0.27",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.2",
+]
+
+[project.scripts]
+onec-stand-mcp = "onec_stand_mcp.server:main"
+
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/onec_stand_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

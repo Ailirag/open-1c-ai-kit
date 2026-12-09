@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "kit": {
+    "repo": "https://github.com/Ailirag/open-1c-ai-kit.git",
+    "branch": "main"
+  },
+  "dependencies": {
+    "onec_lite": {
+      "kind": "git-uv-tool",
+      "repo": "https://github.com/Ailirag/onec-vecgraph.git",
+      "branch": "main",
+      "python": "3.12",
+      "binary": "onec-lite",
+      "installSubdir": "onec-vecgraph"
+    },
+    "cc_1c_skills": {
+      "kind": "git-skills",
+      "repo": "https://github.com/Nikolay-Shirokov/cc-1c-skills.git",
+      "branch": "main",
+      "installSubdir": "cc-1c-skills",
+      "skillsSubdir": ".claude/skills",
+      "skillsSubdirs": [".claude/skills", ".agents/skills"]
+    },
+    "onec_bsl": {
+      "kind": "local-uv-tool",
+      "path": "mcp/onec-bsl-mcp",
+      "binary": "onec-bsl-mcp"
+    },
+    "onec_stand": {
+      "kind": "local-uv-tool",
+      "path": "mcp/onec-stand-mcp",
+      "binary": "onec-stand-mcp"
+    }
+  }
+}

@@ -1,0 +1,146 @@
+{
+  "schemaVersion": 1,
+  "name": "open-1c-ai-kit Clean-Room Skill Regression Suite",
+  "cases": [
+    {
+      "id": "eval-data-model-design",
+      "roleId": "architect",
+      "prompt": "Каким объектом метаданных 1С хранить историю ставок по договору: справочник или периодический регистр сведений?",
+      "expectedSkill": "1c-data-model-design",
+      "requiredKeywords": ["РегистрСведений", "РегистрНакопления", "guides/metadata-selection\\.md", "guides/schema-pitfalls\\.md"]
+    },
+    {
+      "id": "eval-word-fill",
+      "roleId": "business-analyst",
+      "prompt": "Заполни Word-документ протокола ПСИ по шаблону из папки templates/ с автоподсчётом итогов",
+      "expectedSkill": "1c-word-fill",
+      "requiredKeywords": ["scripts/docx-engine\\.js", "schema\\.json", "leftoverTags", "computed"]
+    },
+    {
+      "id": "eval-word-template-author",
+      "roleId": "system-analyst",
+      "prompt": "Сделай переиспользуемый шаблон .docx и schema.json из готового акта Word",
+      "expectedSkill": "1c-word-template-author",
+      "requiredKeywords": ["docx-engine\\.js", "inspect", "tagify", "check"]
+    },
+    {
+      "id": "eval-openspec-flow",
+      "roleId": "developer",
+      "prompt": "/opsx-propose TASK-420 Новый механизм резервирования товара",
+      "expectedSkill": "1c-openspec-flow",
+      "requiredKeywords": ["proposal\\.md", "design\\.md", "tasks\\.md", "openspec/changes", "/receipt html", "As-Is", "To-Be"]
+    },
+    {
+      "id": "eval-repository-manage",
+      "roleId": "developer",
+      "prompt": "Захвати ОбщийМодуль.МойМодуль в Хранилище 1С и синхронизируй с песочницей Базы Б",
+      "expectedSkill": "1c-repository-manage",
+      "requiredKeywords": ["onec_cr_repo_ops", "onec_cr_sandbox_sync", "objects", "prepare_cr_push"]
+    },
+    {
+      "id": "eval-write-tests",
+      "roleId": "qa",
+      "prompt": "Напиши модульный тест YAxUnit и BDD-сценарий Vanessa Automation для проведения документа",
+      "expectedSkill": "1c-write-tests",
+      "requiredKeywords": ["YAxUnit", "ИсполняемыеСценарии", "guides/yaxunit-guide\\.md", "guides/bdd-testing-guide\\.md", "ServerCall"]
+    },
+    {
+      "id": "eval-review-lens",
+      "roleId": "reviewer",
+      "prompt": "Прогони MR через 4-линзовое ревью: архитектура CFE, RLS, блокировки, полнота OpenSpec",
+      "expectedSkill": "1c-review-lens",
+      "requiredKeywords": ["Blocker", "Major", "bsl_scan_overrides", "DEBUG_PROBE", "РАЗРЕШЕННЫЕ"]
+    },
+    {
+      "id": "eval-debug-and-diagnose",
+      "roleId": "developer",
+      "prompt": "Разбери ошибку проведения документа по стеку ЖР и убедись, что временные пробы удалены",
+      "expectedSkill": "1c-debug-and-diagnose",
+      "requiredKeywords": ["DEBUG_PROBE", "find_overrides", "onec_check_bsl", "rollback=true"]
+    },
+    {
+      "id": "eval-quick-lookup",
+      "roleId": "system-analyst",
+      "prompt": "Кто пишет в регистр накопления ТоварыНаСкладах в текущей конфигурации?",
+      "expectedSkill": "1c-quick-lookup",
+      "requiredKeywords": ["list_workspaces", "writes_to", "find_overrides", "onec-lite-policy\\.md"]
+    },
+    {
+      "id": "eval-deep-dive",
+      "roleId": "architect",
+      "prompt": "Проведи глубокое исследование подсистемы взаиморасчётов: каркас объектов, движения и перехваты CFE",
+      "expectedSkill": "1c-deep-dive",
+      "requiredKeywords": ["get_object", "find_handlers", "find_overrides", "read_routine"]
+    },
+    {
+      "id": "eval-quick-fix",
+      "roleId": "developer",
+      "prompt": "Добавь один реквизит в документ и перехват &После в расширении CFE",
+      "expectedSkill": "1c-quick-fix",
+      "requiredKeywords": ["Scope Gate", "cfe-borrow", "cfe-patch-method", "cfe-validate"]
+    },
+    {
+      "id": "eval-system-analysis",
+      "roleId": "system-analyst",
+      "prompt": "Сделай GAP-анализ требований As-Is / To-Be по текущей конфигурации 1С",
+      "expectedSkill": "1c-system-analysis",
+      "requiredKeywords": ["As-Is", "To-Be", "GAP-XXX", "fts_search", "guides/gap-and-spec-guide\\.md"]
+    },
+    {
+      "id": "eval-implement-feature",
+      "roleId": "developer",
+      "prompt": "Реализуй доработку по спецификации с проверкой BSL и валидацией XML",
+      "expectedSkill": "1c-implement-feature",
+      "requiredKeywords": ["guides/bsl-engineering\\.md", "ДоработкиПроекта", "bsl_check_diff", "cfe-validate"]
+    },
+    {
+      "id": "eval-code-review",
+      "roleId": "reviewer",
+      "prompt": "Проведи код-ревью доработки BSL и вынеси вердикт по рубрике",
+      "expectedSkill": "1c-code-review",
+      "requiredKeywords": ["guides/review-rubric\\.md", "Возврат на доработку", "find_overrides", "ОбменДанными\\.Загрузка"]
+    },
+    {
+      "id": "eval-architecture-design",
+      "roleId": "architect",
+      "prompt": "Проведи технологическое ревью проекта: ограничения платформы, индексы, блокировки и совместимость с БСП",
+      "expectedSkill": "1c-architecture-design",
+      "requiredKeywords": ["PLAT-XXX", "PERF-XXX", "COMPAT-XXX", "guides/architecture-review-guide\\.md"]
+    },
+    {
+      "id": "eval-merge-vendor-update",
+      "roleId": "developer",
+      "prompt": "Помоги обновить нетиповую конфигурацию на новый релиз поставщика и перенести доработку в CFE",
+      "expectedSkill": "1c-merge-vendor-update",
+      "requiredKeywords": ["ParentConfigurations\\.bin", "bsl_scan_overrides", "cfe-transfer", "CheckConfig", "/receipt html"]
+    },
+    {
+      "id": "eval-user-docs",
+      "roleId": "business-analyst",
+      "prompt": "Подготовь пользовательскую инструкцию и Release Notes в docs/ по реализованной доработке 1С",
+      "expectedSkill": "1c-user-docs",
+      "requiredKeywords": ["Скриншот", "docs/", "find_role_grants"]
+    },
+    {
+      "id": "eval-archify",
+      "roleId": "architect",
+      "prompt": "Нарисуй Mermaid-схему подсистемы и зависимостей расширений CFE",
+      "expectedSkill": "1c-archify",
+      "requiredKeywords": ["Mermaid", "ARCHIFY_UPDATE_CHECK_DISABLED=1", "flowchart"]
+    },
+    {
+      "id": "eval-layout-from-excel",
+      "roleId": "developer",
+      "prompt": "Сделай макет печатной формы 1С из файла Excel",
+      "expectedSkill": "1c-layout-from-excel",
+      "requiredKeywords": ["mxl-compile|Макет|Excel"]
+    },
+    {
+      "id": "eval-change-package",
+      "roleId": "developer",
+      "prompt": "Подготовь пакет ручных правок Найти/Заменить для базы без XML-загрузки",
+      "expectedSkill": "1c-change-package",
+      "requiredKeywords": ["Найти", "Заменить"]
+    }
+  ]
+}

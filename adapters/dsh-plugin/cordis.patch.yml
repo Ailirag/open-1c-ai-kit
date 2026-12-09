@@ -1,0 +1,15 @@
+# Однооконный менеджер open-1c-ai-kit для DeepSeek Harness.
+- insert:
+    - id: open-1c-kit-manager
+      name: '@open-1c-ai/dsh-kit-manager'
+      config:
+        kitRoot: ''
+        reposDir: ''
+        dshProfileDir: ''
+        globalSkillsDir: ''
+- id: web-runtime
+  config:
+    openBrowser: !!js ctx.webStartup.openBrowser
+    printUrl: true
+    publicUrl: !!js ctx.webStartup.publicUrl
+    surfaceContext: false
