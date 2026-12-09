@@ -49,7 +49,7 @@ jobs:
         run: uv run --project mcp/onec-stand-mcp pytest mcp/onec-stand-mcp/tests
 
       - name: Test adapters
-        run: python -m pytest adapters/tests
+        run: uv run --with pytest --with pyyaml pytest adapters/tests
 
       - name: Test DSH UI plugin (all Node test suites)
         shell: pwsh
