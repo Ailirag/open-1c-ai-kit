@@ -43,9 +43,9 @@ description: "Полный цикл реализации функциональ�
 - Проверяй селективность запросов по `get_metadata_indexes`, передавай условия в параметры виртуальных таблиц, оборачивай транзакции в `Попытка ... Исключение` с `ОтменитьТранзакцию()`.
 
 ### Фаза 4. Контроль качества (Quality Gates)
-1. **XML-валидация:** `cfe-validate` + `meta-validate` (и `form-validate` / `role-validate` по затронутым файлам) — **0 ошибок**.
-2. **BSL и перехваты:** запусти `onec_check_bsl(path)` или `onec_bsl` (`bsl_check_diff`, `bsl_scan_overrides`) строго по изменённым файлам / каталогу расширения (никогда не сканируй корень полной конфигурации целиком!).
-3. **Проверка на dev-стенде (при наличии):** проверь компиляцию и применимость (`db-cfe-admin check` / `CheckConfig`), при необходимости выполни точечные пробы через `onec_stand` (`rollback=true`) и подготовь тесты (`1c-write-tests`).
+1. **XML-валидация:** `cfe-validate` + `meta-validate` (и `form-validate` / `role-validate` по затронутым файлам) + `onec_check_xml_integrity` (контроль структуры XML и дублей UUID) — **0 ошибок**.
+2. **BSL и перехваты:** запусти `onec_check_bsl(path)` или `onec_bsl` (`bsl_check_diff`, `bsl_check_files`, `bsl_scan_overrides`) строго по изменённым файлам / каталогу расширения (никогда не сканируй корень полной конфигурации целиком!).
+3. **Проверка на dev-стенде (при наличии):** проверь доступность стенда (`stand_health`), компиляцию и применимость (`db-cfe-admin check` / `CheckConfig` / `onec_build_artifact`, разбор протокола через `onec_parse_check_log`), при необходимости выполни точечные пробы через `onec_stand` (`rollback=true`) и подготовь тесты (`1c-write-tests`). Для настройки стендов/профилей прямо из чата доступен `onec_kit_configure`.
 
 ---
 

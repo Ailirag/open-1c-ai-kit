@@ -384,6 +384,97 @@ def test_oss_hygiene_gate_secrets_rfc1918_extra_denylist_and_reference_corpus(tm
     assert any("6-gram overlap" in item for item in issues_ngram)
 
 
+def test_install_project_kit_renders_roles_block_idempotently(tmp_path: Path):
+    # 1. Synthetic kit with explicit systemPrompt + tools to test block structure & idempotency
+    synth_kit = tmp_path / "synth_kit"
+    (synth_kit / "rules").mkdir(parents=True)
+    (synth_kit / "skills" / "demo-skill").mkdir(parents=True)
+    (synth_kit / "AGENTS.md").write_text("# Base 1C Kit Instructions\n", encoding="utf-8")
+    (synth_kit / "rules" / "README.md").write_text("# Rules\n", encoding="utf-8")
+    (synth_kit / "skills" / "demo-skill" / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+    (synth_kit / "roles.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "roles": {
+                    "developer": {
+                        "title": "Разработчик 1С",
+                        "presetId": "open-1c-developer",
+                        "order": 40,
+                        "description": "Реализация и тестирование доработок",
+                        "skills": ["demo-skill"],
+                        "rules": "all",
+                        "mcp": ["onec_lite", "onec_bsl", "onec_stand"],
+                        "tools": ["onec_check_bsl", "onec_build_artifact", "bsl_check_snippet"],
+                        "cc_1c_skill_groups": ["inspect", "author"],
+                        "systemPrompt": "Работай по циклу: поиск через onec_lite, правка, проверка onec_check_bsl.",
+                    },
+                    "qa": {
+                        "title": "QA / Тестировщик",
+                        "presetId": "open-1c-qa",
+                        "order": 60,
+                        "description": "Тест-план и проверка стендов",
+                        "skills": ["demo-skill"],
+                        "rules": ["README.md"],
+                        "mcp": ["onec_lite", "onec_stand"],
+                        "tools": ["stand_query", "stand_exec_bsl"],
+                        "cc_1c_skill_groups": ["inspect"],
+                        "systemPrompt": "Проверяй сценарии на dev/test стенде через stand_query и stand_exec_bsl.",
+                    },
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "AGENTS.md").write_text("# Custom Team Header\nKeep custom section.\n", encoding="utf-8")
+
+    res1 = rcc.install_project_kit(proj, selected_roles=["qa", "developer"], kit_dir=synth_kit)
+    assert res1["roles_block"] is True
+    txt1 = (proj / "AGENTS.md").read_text(encoding="utf-8")
+    assert "Keep custom section." in txt1
+    assert txt1.count(rcc.ROLES_BEGIN) == 1
+    assert txt1.count(rcc.ROLES_END) == 1
+    assert "open-1c-developer" in txt1
+    assert "onec_check_bsl" in txt1
+    assert "Работай по циклу: поиск через onec_lite" in txt1
+    assert "open-1c-qa" in txt1
+    assert "stand_exec_bsl" in txt1
+    # Ordered by role.order (developer=40 before qa=60)
+    assert txt1.index("open-1c-developer") < txt1.index("open-1c-qa")
+
+    # Repeated call is idempotent (no duplicate markers or blocks)
+    res2 = rcc.install_project_kit(proj, update_only=True, selected_roles=["qa", "developer"], kit_dir=synth_kit)
+    assert res2["roles_block"] is True
+    txt2 = (proj / "AGENTS.md").read_text(encoding="utf-8")
+    assert txt2 == txt1
+    assert txt2.count(rcc.ROLES_BEGIN) == 1
+    assert txt2.count(rcc.ROLES_END) == 1
+
+    # Changing selected roles replaces block cleanly without leaving stale roles
+    res3 = rcc.install_project_kit(proj, update_only=True, selected_roles=["qa"], kit_dir=synth_kit)
+    assert res3["roles_block"] is True
+    txt3 = (proj / "AGENTS.md").read_text(encoding="utf-8")
+    assert txt3.count(rcc.ROLES_BEGIN) == 1
+    assert "open-1c-qa" in txt3
+    assert "open-1c-developer" not in txt3
+
+    # 2. Smoke check against real kit/roles.json
+    real_proj = tmp_path / "real_proj"
+    real_proj.mkdir()
+    real_res = rcc.install_project_kit(real_proj, selected_roles=["developer", "architect"])
+    assert real_res["roles_block"] is True
+    real_txt = (real_proj / "AGENTS.md").read_text(encoding="utf-8")
+    assert real_txt.count(rcc.ROLES_BEGIN) == 1
+    assert real_txt.count(rcc.ROLES_END) == 1
+    assert "`developer`" in real_txt
+    assert "`architect`" in real_txt
+
+
+
 
 
 

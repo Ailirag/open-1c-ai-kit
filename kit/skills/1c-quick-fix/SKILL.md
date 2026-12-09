@@ -23,7 +23,7 @@ description: "Быстрая локализованная доработка 1С
 ## Порядок работы
 
 1. **Read-only preflight и разведка:**
-   - При наличии dev-стенда/CR сделай быструю read-only проверку статуса (`stand_list` / `onec_cr_sandbox_sync(status)` / `onec_kit_help`) без холостой сборки.
+   - При наличии dev-стенда/CR сделай быструю read-only проверку статуса (`stand_list` / `stand_health` / `onec_cr_sandbox_sync(status)` / `onec_kit_help`; при необходимости настройки параметров стенда или окружения используй `onec_kit_configure`) без холостой сборки.
    - Определи целевой каталог выгрузки (`src/cf` или `src/cfe/<ИмяРасширения>`). Прямые правки боевого контура запрещены.
    - Через `onec_lite` (`list_workspaces`, `get_object`, `find_handlers`, `find_overrides`, `fts_search`) убедись, что нужного метода ещё нет и нет конфликтующего `&Вместо` в других расширениях.
 2. **Правка метаданных и XML через `cc-1c-skills`:**
@@ -32,6 +32,6 @@ description: "Быстрая локализованная доработка 1С
    - Сверься с `../1c-implement-feature/guides/bsl-engineering.md` и справкой `.hbk` активной платформы (`platform_versions` → `platform_search` / `platform_get_document`), особенно для обработчиков `ОписаниеОповещения`.
    - Предпочитай `&Перед` / `&После` / `&ИзменениеИКонтроль`, не оставляй пустых `Исключение`, используй `&Параметр` в запросах и `НСтр("ru = '...'")`.
 4. **Обязательные Quality Gates:**
-   - XML-валидация (`cfe-validate`, `meta-validate`, `form-validate`, `role-validate`).
-   - Статический анализ (`onec_check_bsl(path)` / `onec_bsl`: `bsl_check_diff` + `bsl_scan_overrides`) строго по изменённым файлам или каталогу расширения.
+   - XML-валидация (`cfe-validate`, `meta-validate`, `form-validate`, `role-validate`) и контроль целостности XML/UUID через `onec_check_xml_integrity`.
+   - Статический анализ (`onec_check_bsl(path)` / `onec_bsl`: `bsl_check_diff`, `bsl_check_files`, `bsl_scan_overrides`) строго по изменённым файлам или каталогу расширения, а при проверке в Конфигураторе — разбор протокола через `onec_parse_check_log`.
 5. **Короткий отчёт:** список реально изменённых файлов/объектов, результаты проверок и перечень ручных действий разработчика (загрузка `.cfe`, обновление БД, проверка в клиенте).

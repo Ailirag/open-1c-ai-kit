@@ -1,7 +1,7 @@
-// Host half for @open-1c-ai/dsh-kit-manager v0.5.0 (zero external npm deps).
+// Host half for @open-1c-ai/dsh-kit-manager v0.5.1 (zero external npm deps).
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -90,7 +90,7 @@ const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_KIT_ROOT = resolve(__dirname, '..', '..');
 
-export const PLUGIN_VERSION = '0.5.0';
+export const PLUGIN_VERSION = '0.5.1';
 export const name = '@open-1c-ai/dsh-kit-manager';
 export const inject = ['webServer'];
 
@@ -101,6 +101,123 @@ export const UNIVERSAL_1C_SYNTAX_POLICY = [
   '- **Метаданные (`onec_lite`):** проверяй реальные реквизиты, длины `CodeLength`/`DescriptionLength`, индексы и перехваты (`get_object`, `get_metadata_indexes`, `read_routine`).',
   '- **Проверка BSL (`onec_check_bsl`):** прогоняй сгенерированные сниппеты/запросы (`code`) и изменённые `.bsl` файлы (`path`) через локальный Rust `bsl-analyzer` до сдачи ответа.',
 ].join('\n');
+
+export const ONEC_TOOLS_MAP_BLOCK = [
+  '## Карта инструментов 1С (open-1c-ai-kit)',
+  '- **DSH-инструменты (9):** `onec_check_bsl` (проверка `.bsl`/сниппетов/запросов через Rust `bsl-analyzer`), `onec_check_xml_integrity` (конфликты Git, missing/orphan и дубли UUID XML), `onec_parse_check_log` (разбор логов `CheckConfig`/`ibcmd`), `onec_build_artifact` (сборка/выгрузка `.epf`/`.erf`/`.cf`/`.cfe` через `ibcmd`/`1cv8`), `onec_cr_sandbox_sync` (двухбазовая песочница ХР База А <-> Git XML <-> База Б), `onec_cr_repo_ops` (операции Хранилища 1С), `onec_read_document` (офлайн-чтение `.docx`/`.xlsx`/`.pptx`/`.odt`/`.pdf`), `onec_kit_help` (живая zero-secret диагностика), `onec_kit_configure` (безопасная настройка рабочего места без секретов).',
+  '- **MCP-серверы (3):** `onec_lite` (метаданные, `.hbk` справка, FTS5, перехваты, права), `onec_bsl` (`bsl_check_diff`, `bsl_check_snippet`, `bsl_scan_overrides`, `bsl_baseline_capture`, `bsl_doctor`), `onec_stand` (`stand_list`, `stand_health`, `stand_query`, `stand_exec_bsl`, `stand_eventlog_tail`, `stand_publish_odata`).',
+  '- **Slash-команды:** `/help-1c`, `/receipt`, `/1c-mode`, `/cr-profile`, `/opsx-propose`, `/pii`, `/bsl-guard`.',
+].join('\n');
+
+const HARNESS_TOOL_BUILDERS = {
+  shell: () => (process.platform === 'win32'
+    ? [{ name: '@deepseek-ai/dsh-tool-pwsh' }]
+    : [{ name: '@deepseek-ai/dsh-tool-bash' }]),
+  files: () => [{ name: '@deepseek-ai/dsh-tool-fs', config: { applyPatch: false } }],
+  search: () => [{ name: '@deepseek-ai/dsh-tool-fs-search', config: { sampleOverCapGlobResults: false } }],
+  jobs: () => [{ name: '@deepseek-ai/dsh-tool-jobs' }],
+  schedule: () => [{ name: '@deepseek-ai/dsh-tool-schedule' }],
+  skills: () => [
+    { name: '@deepseek-ai/dsh-skill-filesystem' },
+    { name: '@deepseek-ai/dsh-tool-skill', config: { catalogDescriptionMaxLength: 200 } },
+  ],
+  'ask-user': () => [{ name: '@deepseek-ai/dsh-tool-ask-user' }],
+  todo: () => [{ name: '@deepseek-ai/dsh-tool-todo', config: { allowParallelInProgress: true } }],
+  web: () => [{ name: '@deepseek-ai/dsh-tool-web', config: { fetch: true, searchTimeoutMs: 60000 } }],
+  present: () => [{ name: '@deepseek-ai/dsh-tool-present' }],
+};
+
+const COMPACTION_GROUP = {
+  name: 'cordis:group',
+  group: true,
+  isolate: { compaction: true, toolResultPruner: true },
+  config: [
+    { name: '@deepseek-ai/dsh-compaction-basic' },
+    { name: '@deepseek-ai/dsh-command-compact' },
+    {
+      name: '@deepseek-ai/dsh-compaction-tool-result-pruner',
+      config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 },
+    },
+  ],
+};
+
+const DEFAULT_ROLE_HARNESS_TOOLS = {
+  'business-analyst': ['files', 'search', 'skills', 'ask-user', 'todo', 'present'],
+  'system-analyst': ['files', 'search', 'skills', 'ask-user', 'todo', 'present'],
+  architect: ['shell', 'files', 'search', 'skills', 'ask-user', 'todo', 'web', 'present'],
+  developer: ['shell', 'files', 'search', 'jobs', 'skills', 'ask-user', 'todo', 'web', 'present'],
+  reviewer: ['shell', 'files', 'search', 'skills', 'ask-user', 'todo', 'web', 'present'],
+  qa: ['shell', 'files', 'search', 'jobs', 'skills', 'ask-user', 'todo', 'web', 'present'],
+};
+
+const DEFAULT_ROLE_TOOLS = {
+  'business-analyst': ['onec_lite', 'onec_read_document', 'onec_kit_help'],
+  'system-analyst': ['onec_lite', 'onec_stand', 'onec_read_document', 'onec_kit_help'],
+  architect: ['onec_lite', 'onec_bsl', 'onec_check_bsl', 'onec_read_document'],
+  developer: ['onec_lite', 'onec_bsl', 'onec_stand', 'onec_check_bsl', 'onec_check_xml_integrity', 'onec_build_artifact', 'onec_parse_check_log', 'onec_cr_sandbox_sync', 'onec_cr_repo_ops', 'onec_kit_help', 'onec_kit_configure'],
+  reviewer: ['onec_lite', 'onec_bsl', 'onec_check_bsl', 'onec_check_xml_integrity'],
+  qa: ['onec_lite', 'onec_stand', 'onec_check_bsl', 'onec_parse_check_log', 'onec_read_document'],
+};
+
+export function loadRolesCatalog(rolesJsonPath) {
+  let rawRoles = {};
+  try {
+    if (rolesJsonPath && existsSync(rolesJsonPath)) {
+      const parsed = JSON.parse(readFileSync(rolesJsonPath, 'utf8').replace(/^\uFEFF/, ''));
+      if (parsed?.roles && typeof parsed.roles === 'object') {
+        rawRoles = parsed.roles;
+      }
+    }
+  } catch {
+    rawRoles = {};
+  }
+  const entries = Object.entries(rawRoles);
+  return entries.map(([roleKey, role], idx) => {
+    const r = role && typeof role === 'object' ? role : {};
+    const presetId = String(r.presetId || `open-1c-${roleKey}`).trim();
+    const title = String(r.title || roleKey).trim();
+    const description = String(r.description || '').trim();
+    const order = Number.isFinite(Number(r.order)) ? Number(r.order) : (idx + 1) * 10;
+    const harnessTools = Array.isArray(r.harnessTools) && r.harnessTools.length > 0
+      ? r.harnessTools.map((t) => String(t || '').trim()).filter(Boolean)
+      : (DEFAULT_ROLE_HARNESS_TOOLS[roleKey] || ['files', 'search', 'skills', 'ask-user', 'todo', 'present']);
+    const tools = Array.isArray(r.tools) && r.tools.length > 0
+      ? r.tools.map((t) => String(t || '').trim()).filter(Boolean)
+      : (DEFAULT_ROLE_TOOLS[roleKey] || ['onec_lite', 'onec_kit_help']);
+    const systemPrompt = String(r.systemPrompt || '').trim()
+      || `Ты — ${title} 1С. ${description}. Используй доступные инструменты: ${tools.join(', ')}.`;
+    return {
+      key: roleKey,
+      presetId,
+      title,
+      description,
+      order,
+      harnessTools,
+      tools,
+      mcp: Array.isArray(r.mcp) ? r.mcp : [],
+      skills: Array.isArray(r.skills) ? r.skills : [],
+      systemPrompt,
+    };
+  }).sort((a, b) => a.order - b.order);
+}
+
+function buildRolePresetPlugins(role, extraContextLines = [], { includeOnecPolicy = true } = {}) {
+  const prefixParts = includeOnecPolicy
+    ? [role.systemPrompt, UNIVERSAL_1C_SYNTAX_POLICY, ...extraContextLines.filter(Boolean)]
+    : [role.systemPrompt, ...extraContextLines.filter(Boolean)];
+  const fullPrefix = prefixParts.filter(Boolean).join('\n\n');
+  const plugins = [
+    { name: '@deepseek-ai/dsh-persona', config: { prefix: fullPrefix } },
+    { name: '@deepseek-ai/dsh-agent-instructions', config: { maxBytes: 65536 } },
+    { name: '@deepseek-ai/dsh-time-context' },
+  ];
+  for (const toolId of (role.harnessTools || [])) {
+    const builder = HARNESS_TOOL_BUILDERS[toolId];
+    if (builder) plugins.push(...builder());
+  }
+  plugins.push(COMPACTION_GROUP);
+  return plugins;
+}
 
 const ASYNC_SANDBOX_OPS = new Set([
   'sync_workspace',
@@ -441,7 +558,7 @@ function isOnecAgentPreset(agent = null) {
   for (const f of fields) {
     const s = String(f || '').trim().toLowerCase();
     if (!s) continue;
-    if (/(?:^|[-_])(1c|1с|onec)(?:$|[-_])|^(?:developer|analyst|reviewer|qa|architect)$/i.test(s)) {
+    if (/^open-1c-|(?:^|[-_])(1c|1с|onec)(?:$|[-_])|^(?:business-analyst|system-analyst|developer|analyst|reviewer|qa|architect)$/i.test(s)) {
       return true;
     }
   }
@@ -2890,6 +3007,31 @@ export function apply(ctx, config = {}) {
     isEnabled: () => Boolean(normalizeGuardsConfig(cachedUi.guards || {}).piiFilterEnabled),
   });
 
+  const buildActiveEnvironmentLines = () => {
+    const lines = [];
+    const activeWsName = cachedLiteState.active || '';
+    const activeWs = activeWsName ? cachedLiteState.workspaces?.[activeWsName] : null;
+    if (activeWsName || cachedWsRoot) {
+      const fmt = detectWorkspaceFormat(activeWs?.root || cachedWsRoot);
+      const hbkVers = (activeWs?.platform_help || cachedLiteState.platform_help || [])
+        .map((h) => h?.version).filter(Boolean).join(', ');
+      lines.push(`- **Активный workspace 1С:** \`${activeWsName || 'default'}\` (${fmt}${activeWs?.root ? `, root: ${activeWs.root}` : ''}${hbkVers ? `, .hbk: ${hbkVers}` : ''}).`);
+    }
+    const defStandId = cachedStands.default || '';
+    const defStand = defStandId ? cachedStands.stands?.[defStandId] : null;
+    if (defStand) {
+      const target = defStand.kind === 'file' ? defStand.file_path : (defStand.kind === 'server' ? `${defStand.server}/${defStand.ref}` : defStand.url);
+      lines.push(`- **Стенд по умолчанию:** \`${defStandId}\` (${defStand.kind}, роль: ${defStand.role || 'dev'}, ${target}${defStand.platform ? `, платформа ${defStand.platform}` : ''}).`);
+    }
+    const cr = normalizeCrState(cachedUi.cr || {});
+    const activeCr = cr.profiles.find((p) => p.id === cr.activeProfileId) || null;
+    if (activeCr) {
+      const addr = activeCr.repoHost && activeCr.repoName ? `tcp://${activeCr.repoHost}:${activeCr.repoPort}/${activeCr.repoName}` : activeCr.repoName;
+      lines.push(`- **Активный CR-профиль:** \`${activeCr.id}\` (${activeCr.name}${addr ? `, ${addr}` : ''}, политика захвата: ${activeCr.lockPolicy}).`);
+    }
+    return lines;
+  };
+
   // System prompt context injection when 1C context is active
   let systemPromptRegistered = false;
   const registerSystemPrompt = (spSvc, ownerCtx = ctx) => {
@@ -2901,28 +3043,33 @@ export function apply(ctx, config = {}) {
       if (!isOnecActiveFor({ sessionId: sid, cwd, agent: spInfo?.agent || null })) {
         return '';
       }
-      const lines = [UNIVERSAL_1C_SYNTAX_POLICY];
-      const activeWsName = cachedLiteState.active || '';
-      const activeWs = activeWsName ? cachedLiteState.workspaces?.[activeWsName] : null;
-      if (activeWsName || cachedWsRoot) {
-        const fmt = detectWorkspaceFormat(activeWs?.root || cachedWsRoot);
-        const hbkVers = (activeWs?.platform_help || cachedLiteState.platform_help || [])
-          .map((h) => h?.version).filter(Boolean).join(', ');
-        lines.push(`- **Активный workspace 1С:** \`${activeWsName || 'default'}\` (${fmt}${activeWs?.root ? `, root: ${activeWs.root}` : ''}${hbkVers ? `, .hbk: ${hbkVers}` : ''}).`);
+      const envLines = buildActiveEnvironmentLines();
+      const blocks = [
+        UNIVERSAL_1C_SYNTAX_POLICY,
+        ...(envLines.length > 0 ? [envLines.join('\n')] : []),
+        ONEC_TOOLS_MAP_BLOCK,
+      ];
+
+      // Add concise prompt for active selected roles (`ui.roles`)
+      const catalog = loadRolesCatalog(routes._rolesJsonPath);
+      const selectedRoleKeys = Array.isArray(cachedUi.roles) && cachedUi.roles.length > 0
+        ? cachedUi.roles.map((r) => String(r || '').trim()).filter(Boolean)
+        : ['developer'];
+      const matchedRoles = selectedRoleKeys
+        .map((k) => catalog.find((r) => r.key === k || r.presetId === k))
+        .filter(Boolean);
+      if (matchedRoles.length > 0) {
+        const roleLines = ['## Активные роли 1С'];
+        for (const role of matchedRoles.slice(0, 4)) {
+          const shortPrompt = role.systemPrompt.length > 420
+            ? `${role.systemPrompt.slice(0, 417).trimEnd()}...`
+            : role.systemPrompt;
+          roleLines.push(`- **${role.title}** (\`${role.key}\`, инструменты: ${role.tools.join(', ')}): ${shortPrompt}`);
+        }
+        blocks.push(roleLines.join('\n'));
       }
-      const defStandId = cachedStands.default || '';
-      const defStand = defStandId ? cachedStands.stands?.[defStandId] : null;
-      if (defStand) {
-        const target = defStand.kind === 'file' ? defStand.file_path : (defStand.kind === 'server' ? `${defStand.server}/${defStand.ref}` : defStand.url);
-        lines.push(`- **Стенд по умолчанию:** \`${defStandId}\` (${defStand.kind}, роль: ${defStand.role || 'dev'}, ${target}${defStand.platform ? `, платформа ${defStand.platform}` : ''}).`);
-      }
-      const cr = normalizeCrState(cachedUi.cr || {});
-      const activeCr = cr.profiles.find((p) => p.id === cr.activeProfileId) || null;
-      if (activeCr) {
-        const addr = activeCr.repoHost && activeCr.repoName ? `tcp://${activeCr.repoHost}:${activeCr.repoPort}/${activeCr.repoName}` : activeCr.repoName;
-        lines.push(`- **Активный CR-профиль:** \`${activeCr.id}\` (${activeCr.name}${addr ? `, ${addr}` : ''}, политика захвата: ${activeCr.lockPolicy}).`);
-      }
-      return lines.join('\n');
+
+      return blocks.join('\n\n');
     });
     if (typeof dispose === 'function' && typeof ownerCtx?.effect === 'function') {
       ownerCtx.effect(() => dispose);
@@ -3286,6 +3433,133 @@ export function apply(ctx, config = {}) {
   if (ctx?.inject) {
     ctx.inject(['systemPrompt'], (spCtx) => {
       if (spCtx?.systemPrompt) registerSystemPrompt(spCtx.systemPrompt, spCtx);
+    });
+
+    ctx.inject(['agentPresets'], (apCtx) => {
+      const presetSvc = apCtx?.agentPresets;
+      if (!presetSvc || typeof presetSvc.register !== 'function') return;
+
+      const presetDisposers = new Map();
+      const presetSignatures = new Map();
+
+      const readDefaultPresetId = () => {
+        try {
+          if (typeof presetSvc.getDefaultId === 'function') return String(presetSvc.getDefaultId() || '').trim();
+          if (typeof presetSvc.defaultId === 'string') return presetSvc.defaultId.trim();
+          if (typeof presetSvc.selectedDefault === 'string') return presetSvc.selectedDefault.trim();
+        } catch { /* ignore */ }
+        return '';
+      };
+
+      const unregisterPreset = (presetId) => {
+        const dispose = presetDisposers.get(presetId);
+        presetDisposers.delete(presetId);
+        presetSignatures.delete(presetId);
+        if (typeof dispose === 'function') {
+          try {
+            const res = dispose();
+            if (res && typeof res.catch === 'function') res.catch(() => {});
+          } catch { /* ignore */ }
+        }
+      };
+
+      const buildPresetDef = (role, { neutral = false } = {}) => {
+        if (neutral) {
+          const neutralRole = {
+            ...role,
+            harnessTools: ['files', 'search', 'skills', 'ask-user', 'todo', 'present'],
+            systemPrompt: 'Режим 1С-контекста выключен. Работайте как универсальный ассистент без 1С-инструментов.',
+          };
+          return {
+            id: role.presetId,
+            name: `1С · ${role.title}`,
+            description: 'Режим 1С выключен — сессия запускается в нейтральном режиме.',
+            order: role.order,
+            plugins: buildRolePresetPlugins(neutralRole, [], { includeOnecPolicy: false }),
+          };
+        }
+        const envLines = buildActiveEnvironmentLines();
+        const extraLines = [
+          ...(envLines.length > 0 ? [`## Текущее окружение 1С\n${envLines.join('\n')}`] : []),
+          `## Доступные инструменты роли\n- Профильные инструменты: ${role.tools.join(', ')}\n${ONEC_TOOLS_MAP_BLOCK}`,
+        ];
+        return {
+          id: role.presetId,
+          name: `1С · ${role.title}`,
+          description: role.description,
+          order: role.order,
+          plugins: buildRolePresetPlugins(role, extraLines, { includeOnecPolicy: true }),
+        };
+      };
+
+      const syncRolePresets = (scopeOverride = null) => {
+        const sc = normalizeScopeConfig(scopeOverride || cachedUi.scope || {});
+        const roles = loadRolesCatalog(routes._rolesJsonPath);
+        const defaultPresetId = readDefaultPresetId();
+        const isOff = sc.onecContextMode === 'off';
+        const desiredIds = new Set(isOff ? [] : roles.map((r) => r.presetId));
+
+        for (const existingId of [...presetDisposers.keys()]) {
+          if (!desiredIds.has(existingId) && existingId !== defaultPresetId) {
+            unregisterPreset(existingId);
+          }
+        }
+
+        const targets = isOff
+          ? roles.filter((r) => defaultPresetId && r.presetId === defaultPresetId).map((r) => ({ role: r, neutral: true }))
+          : roles.map((r) => ({ role: r, neutral: false }));
+
+        for (const { role, neutral } of targets) {
+          const def = buildPresetDef(role, { neutral });
+          const sig = JSON.stringify(def);
+          if (presetDisposers.has(role.presetId) && presetSignatures.get(role.presetId) === sig) {
+            continue;
+          }
+          unregisterPreset(role.presetId);
+          try {
+            const regRes = presetSvc.register(def);
+            if (typeof regRes === 'function') {
+              presetDisposers.set(role.presetId, regRes);
+              presetSignatures.set(role.presetId, sig);
+            } else if (regRes && typeof regRes.then === 'function') {
+              presetSignatures.set(role.presetId, sig);
+              regRes.then((disposeFn) => {
+                if (typeof disposeFn === 'function') {
+                  if (presetSignatures.get(role.presetId) === sig) {
+                    presetDisposers.set(role.presetId, disposeFn);
+                  } else {
+                    try { disposeFn(); } catch { /* ignore */ }
+                  }
+                }
+              }).catch(() => {
+                if (presetSignatures.get(role.presetId) === sig) {
+                  presetSignatures.delete(role.presetId);
+                }
+              });
+            }
+          } catch {
+            // non-fatal preset registration error
+          }
+        }
+      };
+
+      syncRolePresets();
+      const unsubScopePresets = routes._onScopeChanged((nextScope) => {
+        if (nextScope && typeof nextScope === 'object') {
+          cachedUi = { ...cachedUi, scope: normalizeScopeConfig(nextScope) };
+        }
+        syncRolePresets(nextScope || cachedUi.scope);
+      });
+      const unsubMutPresets = routes._onStateMutated(() => {
+        void refreshCached().then(() => syncRolePresets());
+      });
+      apCtx.effect(() => () => {
+        unsubScopePresets();
+        unsubMutPresets();
+        for (const pid of [...presetDisposers.keys()]) {
+          unregisterPreset(pid);
+        }
+      });
     });
 
     ctx.inject(['tools'], (tCtx) => {

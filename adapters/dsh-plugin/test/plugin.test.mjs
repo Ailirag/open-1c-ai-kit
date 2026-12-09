@@ -68,8 +68,8 @@ function makeReq(method, url, bodyObj = null) {
 test('package.json and cordis.patch.yml are valid', async () => {
   const pkg = JSON.parse(await readFile(join(PLUGIN_DIR, 'package.json'), 'utf8'));
   assert.equal(pkg.name, '@open-1c-ai/dsh-kit-manager');
-  assert.equal(pkg.version, '0.5.0');
-  assert.equal(PLUGIN_VERSION, '0.5.0');
+  assert.equal(pkg.version, '0.5.1');
+  assert.equal(PLUGIN_VERSION, '0.5.1');
   assert.ok(pkg.files.includes('kit-state.js'));
   assert.ok(pkg.files.includes('cr-sandbox-sync.js'));
   assert.ok(pkg.files.includes('llm-stream-options.js'));
@@ -617,10 +617,11 @@ test('Phase 1: bsl-analyzer, 2-level rules, ibases.v8i, FTS orphans, preview, v2
   }
 });
 
-function createMockCordisCtx() {
+function createMockCordisCtx({ defaultPresetId = '' } = {}) {
   const routes = new Map();
   const tools = new Map();
   const commands = new Map();
+  const presets = new Map();
   const listeners = new Map();
   const promptProviders = [];
   const cleanups = [];
@@ -644,6 +645,19 @@ function createMockCordisCtx() {
       register(def) {
         commands.set(def.name, def);
         return () => commands.delete(def.name);
+      },
+    },
+    agentPresets: {
+      defaultId: defaultPresetId,
+      getDefaultId: () => defaultPresetId,
+      register(def) {
+        if (presets.has(def.id)) {
+          throw new Error(`Duplicate preset id: ${def.id}`);
+        }
+        presets.set(def.id, def);
+        return () => {
+          if (presets.get(def.id) === def) presets.delete(def.id);
+        };
       },
     },
     systemPrompt: {
@@ -691,6 +705,7 @@ function createMockCordisCtx() {
       _routes: routes,
       _tools: tools,
       _commands: commands,
+      _presets: presets,
       _listeners: listeners,
       _promptProviders: promptProviders,
     };
@@ -887,7 +902,7 @@ test('v0.5 sessionToggles reboot lifecycle, scope isolation, HTTP routes, slash 
     // 1. GET /open-1c-kit/status fields + doctor 60s TTL cache + ?force=1
     const st1 = await callRoute(ctx1._routes, 'GET', '/open-1c-kit/status');
     assert.equal(st1.status, 200);
-    assert.equal(st1.json.pluginVersion, '0.5.0');
+    assert.equal(st1.json.pluginVersion, '0.5.1');
     assert.deepEqual(st1.json.sessionToggles, { rustBslEnabled: true, externalLintEnabled: true });
     assert.equal(st1.json.scope.onecContextMode, 'auto');
     assert.ok(st1.json.dynamicRulesCatalog);
@@ -996,7 +1011,7 @@ test('v0.5 sessionToggles reboot lifecycle, scope isolation, HTTP routes, slash 
 
     const rHelp = await runCmd('help-1c');
     assert.notEqual(rHelp.kind, 'error');
-    assert.match(rHelp.text, /1C AI Kit v0\.5\.0/);
+    assert.match(rHelp.text, /1C AI Kit v0\.5\.1/);
 
     const rPiiOn = await runCmd('pii', 'on');
     assert.equal(rPiiOn.kind, 'success');
@@ -1040,6 +1055,107 @@ test('v0.5 sessionToggles reboot lifecycle, scope isolation, HTTP routes, slash 
     const stAfterReboot = await callRoute(ctx2._routes, 'GET', '/open-1c-kit/status');
     assert.deepEqual(stAfterReboot.json.sessionToggles, { rustBslEnabled: true, externalLintEnabled: true });
     ctx2.dispose();
+  } finally {
+    await rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('v0.5.1 agentPresets registration (6 roles, strict Cordis Proxy, scope off neutral fallback) and systemPrompt tool map', async () => {
+  const sandbox = await mkdtemp(join(tmpdir(), 'open1c-v051-presets-'));
+  try {
+    const litePath = join(sandbox, 'onec-lite', 'config.json');
+    const uiPath = join(sandbox, 'kit-ui-state.json');
+    const standsPath = join(sandbox, 'stands.json');
+    const onecWsDir = join(sandbox, 'onec_cfg');
+    await mkdir(onecWsDir, { recursive: true });
+    await writeFile(join(onecWsDir, 'Configuration.xml'), '<MetaDataObject/>', 'utf8');
+    await updateUiState(uiPath, { roles: ['architect', 'developer'] });
+
+    const ctx = createMockCordisCtx({ defaultPresetId: 'open-1c-developer' });
+    // Strict Cordis Proxy self-check: direct ctx.agentPresets without inject must throw
+    assert.throws(() => ctx.agentPresets, /cannot get property "agentPresets" without inject/);
+
+    apply(ctx, {
+      sandboxMode: true,
+      installBaseDir: sandbox,
+      onecLiteStatePath: litePath,
+      kitUiStatePath: uiPath,
+      standsPath,
+      programRoots: [join(sandbox, 'pf')],
+      execRunner: async () => ({ stdout: '{"tools":{}}', stderr: '' }),
+    });
+
+    // 1. All 6 role presets registered
+    const expectedIds = [
+      'open-1c-business-analyst',
+      'open-1c-system-analyst',
+      'open-1c-architect',
+      'open-1c-developer',
+      'open-1c-reviewer',
+      'open-1c-qa',
+    ];
+    assert.equal(ctx._presets.size, 6);
+    for (const id of expectedIds) {
+      const p = ctx._presets.get(id);
+      assert.ok(p, `Preset ${id} must be registered`);
+      assert.match(p.name, /^1С · /);
+      assert.ok(Array.isArray(p.plugins));
+      const persona = p.plugins.find((pl) => pl.name === '@deepseek-ai/dsh-persona');
+      assert.ok(persona && typeof persona.config?.prefix === 'string');
+      assert.match(persona.config.prefix, /ОписаниеОповещения/);
+      assert.match(persona.config.prefix, /onec_lite/);
+      assert.ok(p.plugins.some((pl) => pl.name === '@deepseek-ai/dsh-agent-instructions'));
+      assert.ok(p.plugins.some((pl) => pl.name === '@deepseek-ai/dsh-time-context'));
+      assert.ok(p.plugins.some((pl) => pl.name === 'cordis:group' && pl.isolate?.compaction));
+    }
+
+    // Developer preset includes shell + jobs tools
+    const devPreset = ctx._presets.get('open-1c-developer');
+    assert.ok(devPreset.plugins.some((pl) => pl.name === '@deepseek-ai/dsh-tool-jobs'));
+    assert.ok(devPreset.plugins.some((pl) => pl.name === '@deepseek-ai/dsh-tool-pwsh' || pl.name === '@deepseek-ai/dsh-tool-bash'));
+
+    // 2. Enhanced systemPrompt.context contains all 9 onec_* tools, MCP servers, commands, and active roles
+    await new Promise((r) => setTimeout(r, 30));
+    const spText = ctx._promptProviders[0]({ sessionId: 'sp-1', cwd: onecWsDir });
+    for (const toolName of [
+      'onec_check_bsl',
+      'onec_check_xml_integrity',
+      'onec_parse_check_log',
+      'onec_build_artifact',
+      'onec_cr_sandbox_sync',
+      'onec_cr_repo_ops',
+      'onec_read_document',
+      'onec_kit_help',
+      'onec_kit_configure',
+    ]) {
+      assert.ok(spText.includes(toolName), `systemPrompt.context must mention ${toolName}`);
+    }
+    assert.match(spText, /onec_lite/);
+    assert.match(spText, /onec_bsl/);
+    assert.match(spText, /onec_stand/);
+    assert.match(spText, /\/help-1c/);
+    assert.match(spText, /\/receipt/);
+    assert.match(spText, /\/1c-mode/);
+    assert.match(spText, /Архитектор/);
+    assert.match(spText, /Разработчик 1С/);
+
+    // 3. onecContextMode: 'off' removes all 1C presets except selected defaultPresetId (neutralized)
+    await callRoute(ctx._routes, 'POST', '/open-1c-kit/scope', { onecContextMode: 'off' });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(ctx._presets.size, 1);
+    assert.ok(ctx._presets.has('open-1c-developer'));
+    const neutralDev = ctx._presets.get('open-1c-developer');
+    const neutralPersona = neutralDev.plugins.find((pl) => pl.name === '@deepseek-ai/dsh-persona');
+    assert.match(neutralPersona.config.prefix, /выключен/i);
+
+    // Switching back to 'auto' restores all 6 presets
+    await callRoute(ctx._routes, 'POST', '/open-1c-kit/scope', { onecContextMode: 'auto' });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(ctx._presets.size, 6);
+
+    // 4. dispose() removes all registered presets
+    ctx.dispose();
+    assert.equal(ctx._presets.size, 0);
   } finally {
     await rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

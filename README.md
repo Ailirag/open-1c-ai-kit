@@ -81,8 +81,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 -Command
 | **`onec_bsl`** | `stdio` | Быстрая статическая проверка `.bsl`/`.os` и запросов | Нативный Rust `bsl-analyzer` (без Java, fallback на BSL LS), `bsl_check_diff`, `bsl_check_snippet`, `bsl_scan_overrides`, **full-config scan guard**, UNC-staging |
 | **`onec_stand`** | `stdio` | Безопасная проверка логики на данных dev/test стенда | `stand_query`, `stand_exec_bsl` (`rollback=true` по умолчанию), `stand_eventlog_tail`, комплектное расширение `stand-exec.cfe` |
 
-### 2. UI-плагин Workspace Cockpit для DeepSeek Harness (`@open-1c-ai/dsh-kit-manager` v0.5.0)
+### 2. UI-плагин Workspace Cockpit для DeepSeek Harness (`@open-1c-ai/dsh-kit-manager` v0.5.1)
 
+- **Нативные пресеты 6 ролей в DSH (`ctx.agentPresets`) и карта инструментов:** автоматическая регистрация ролевых пресетов `open-1c-business-analyst`..`open-1c-qa` с авторским системным промптом, `UNIVERSAL_1C_SYNTAX_POLICY` и матрицей инструментов (`@deepseek-ai/dsh-persona`), плюс единая карта всех 9 инструментов `onec_*` и MCP в `ctx.systemPrompt.context` (при `onecContextMode === 'off'` пресеты аккуратно снимаются). Для **Codex** и **Antigravity** выбранные ролевые промпты и матрица инструментов идемпотентно записываются в проектный `AGENTS.md`.
 - **3 вкладки + Slide-over Drawers:** «Рабочая зона» (проекты, стенды, Хранилище 1С), «Команда и правила» (роли, правила проекта, экспорт/импорт `team-preset.json` без секретов), «Среда и обновления» (платформы 1С, анализаторы, гварды, `conf.cfg`, автосинхронизация).
 - **Устойчивый UI:** `KitErrorBoundary` на все слоты (включая компактный режим в чате), полноценные темы Light и Dark (`body[data-ds-dark-theme]`), автоматическая пауза поллеров при неактивной вкладке (`document.hidden`).
 - **Двухбазовая CR-песочница (`cr-sandbox-sync.js` + `cr-job-tracker.js`):**

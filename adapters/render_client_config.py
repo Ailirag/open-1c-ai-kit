@@ -18,6 +18,8 @@ DSH_ADAPTER_DIR = Path(__file__).resolve().parent / "dsh"
 
 AGENTS_BEGIN = "<!-- OPEN-1C-AI-KIT-BEGIN -->"
 AGENTS_END = "<!-- OPEN-1C-AI-KIT-END -->"
+ROLES_BEGIN = "<!-- open-1c-ai-kit:roles:start -->"
+ROLES_END = "<!-- open-1c-ai-kit:roles:end -->"
 TOML_BEGIN = "# OPEN-1C-AI-KIT-BEGIN"
 TOML_END = "# OPEN-1C-AI-KIT-END"
 YAML_BEGIN = "# OPEN-1C-AI-KIT-BEGIN"
@@ -155,21 +157,100 @@ def detect_1c_config_root(project_root: Path) -> Path | None:
     return None
 
 
+def _remove_marked_block(existing: str, begin_marker: str, end_marker: str) -> str:
+    pattern = re.compile(
+        r"\r?\n*" + re.escape(begin_marker) + r"[\s\S]*?" + re.escape(end_marker) + r"\r?\n?",
+        re.MULTILINE,
+    )
+    cleaned = pattern.sub("\n", existing)
+    return cleaned.rstrip() + "\n" if cleaned.strip() else ""
+
+
+def render_roles_markdown_block(
+    selected_roles: list[str] | tuple[str, ...] | set[str],
+    kit_dir: Path = KIT_DIR,
+) -> str:
+    """Render managed Markdown section with role systemPrompts and tool matrices from kit/roles.json."""
+    catalog = load_roles_catalog(kit_dir)
+    if not catalog or not selected_roles:
+        return ""
+
+    wanted: list[str] = []
+    seen: set[str] = set()
+    for raw in selected_roles:
+        rid = str(raw or "").strip().lower()
+        if rid and rid in catalog and rid not in seen:
+            seen.add(rid)
+            wanted.append(rid)
+    if not wanted:
+        return ""
+
+    wanted.sort(key=lambda rid: (int(catalog[rid].get("order", 100) or 100), rid))
+
+    lines: list[str] = [
+        "## Активные роли 1С и матрица инструментов",
+        "",
+        "Ниже перечислены выбранные роли проекта, их ролевые инструкции и рекомендуемые инструменты.",
+        "",
+    ]
+    for rid in wanted:
+        spec = catalog[rid]
+        title = str(spec.get("title") or rid).strip()
+        preset_id = str(spec.get("presetId") or "").strip()
+        desc = str(spec.get("description") or "").strip()
+        mcp_list = [str(m).strip() for m in (spec.get("mcp") or []) if str(m).strip()]
+        tools_list = [str(t).strip() for t in (spec.get("tools") or []) if str(t).strip()]
+        cc_groups = [str(g).strip() for g in (spec.get("cc_1c_skill_groups") or []) if str(g).strip()]
+        sys_prompt = str(spec.get("systemPrompt") or "").strip()
+
+        heading = f"### {title} (`{rid}`)"
+        if preset_id:
+            heading += f" — preset `{preset_id}`"
+        lines.append(heading)
+        if desc:
+            lines.append(f"_{desc}_")
+        lines.append("")
+        if mcp_list:
+            lines.append("- **MCP-серверы:** " + ", ".join(f"`{m}`" for m in mcp_list))
+        if tools_list:
+            lines.append("- **Матрица инструментов:** " + ", ".join(f"`{t}`" for t in tools_list))
+        if cc_groups:
+            lines.append("- **Группы `cc-1c-skills`:** " + ", ".join(f"`{g}`" for g in cc_groups))
+        if sys_prompt:
+            lines.append("")
+            lines.append(sys_prompt)
+        lines.append("")
+
+    return "\n".join(lines).rstrip()
+
+
 def install_project_kit(
     project_root: Path,
     *,
     update_only: bool = False,
     selected_skills: set[str] | None = None,
     selected_rules: set[str] | None = None,
+    selected_roles: list[str] | tuple[str, ...] | set[str] | None = None,
+    kit_dir: Path = KIT_DIR,
 ) -> dict:
-    """Install/update AGENTS.md, rules/ (preserving rules/project/), and .agents/skills/."""
-    agents_src = (KIT_DIR / "AGENTS.md").read_text(encoding="utf-8")
+    """Install/update AGENTS.md (with optional managed roles block), rules/, and .agents/skills/."""
+    agents_src = (kit_dir / "AGENTS.md").read_text(encoding="utf-8")
     agents_dst = project_root / "AGENTS.md"
     existing_agents = agents_dst.read_text(encoding="utf-8-sig") if agents_dst.is_file() else ""
     merged_agents = _merge_marked_block(existing_agents, agents_src, AGENTS_BEGIN, AGENTS_END)
+
+    roles_block_rendered = False
+    if selected_roles is not None:
+        roles_md = render_roles_markdown_block(selected_roles, kit_dir=kit_dir)
+        if roles_md:
+            merged_agents = _merge_marked_block(merged_agents, roles_md, ROLES_BEGIN, ROLES_END)
+            roles_block_rendered = True
+        else:
+            merged_agents = _remove_marked_block(merged_agents, ROLES_BEGIN, ROLES_END)
+
     _atomic_write(agents_dst, merged_agents, encoding="utf-8")
 
-    rules_src = KIT_DIR / "rules"
+    rules_src = kit_dir / "rules"
     rules_dst = project_root / "rules"
     copied_rules: list[str] = []
     for src_file in sorted(rules_src.rglob("*")):
@@ -187,7 +268,7 @@ def install_project_kit(
         shutil.copy2(src_file, dst_file)
         copied_rules.append(rel.as_posix())
 
-    skills_src = KIT_DIR / "skills"
+    skills_src = kit_dir / "skills"
     skills_dst = project_root / ".agents" / "skills"
     copied_skills: list[str] = []
     for skill_dir in sorted(skills_src.iterdir()):
@@ -209,7 +290,13 @@ def install_project_kit(
             shutil.copy2(src_file, dst_file)
             copied_skills.append(rel.as_posix())
 
-    return {"agents": str(agents_dst), "rules": copied_rules, "skills": copied_skills, "update_only": update_only}
+    return {
+        "agents": str(agents_dst),
+        "rules": copied_rules,
+        "skills": copied_skills,
+        "roles_block": roles_block_rendered,
+        "update_only": update_only,
+    }
 
 
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -710,6 +797,7 @@ def main(argv: list[str] | None = None) -> int:
             update_only=args.update_only,
             selected_skills=role_sel["skills"],
             selected_rules=role_sel["rules"],
+            selected_roles=role_sel["roles"],
         ),
         "clients": [],
     }

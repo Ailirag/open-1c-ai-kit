@@ -432,12 +432,31 @@ function createMockCordisCtx(declaredInject = []) {
   const commands = new Map();
   const events = new Map();
   const systemPrompts = [];
+  const agentPresets = new Map();
 
   const services = {
     systemPrompt: {
       context(fn) {
         systemPrompts.push(fn);
         return () => {};
+      },
+    },
+    agentPresets: {
+      register(preset) {
+        if (!preset || !preset.id) throw new Error('agentPresets.register requires preset.id');
+        agentPresets.set(preset.id, preset);
+        return () => {
+          agentPresets.delete(preset.id);
+        };
+      },
+      get(id) {
+        return agentPresets.get(id) || null;
+      },
+      has(id) {
+        return agentPresets.has(id);
+      },
+      list() {
+        return [...agentPresets.values()];
       },
     },
     tools: {
@@ -539,7 +558,7 @@ function createMockCordisCtx(declaredInject = []) {
     }
   };
 
-  return { ctx, tools, routes, commands, events, systemPrompts, dispose };
+  return { ctx, tools, routes, commands, events, systemPrompts, agentPresets, dispose };
 }
 
 async function invokeRoute(routesMap, method, path, bodyObj = null) {
@@ -606,12 +625,17 @@ async function runBackendAndSlashGates(tmpDir) {
     },
   };
 
-  // --- Boot #1: strict Cordis Proxy, routes, guards, tools, sessionToggles disable -> skip ---
+  // --- Boot #1: strict Cordis Proxy, routes, guards, tools, agentPresets, systemPrompt, sessionToggles ---
   const host1 = createMockCordisCtx(pluginInject);
   assert.throws(
     () => host1.ctx.fs,
     /cannot get property "fs" without inject/,
-    'Strict Cordis Proxy must throw on direct access to non-injected service',
+    'Strict Cordis Proxy must throw on direct access to non-injected service (fs)',
+  );
+  assert.throws(
+    () => host1.ctx.agentPresets,
+    /cannot get property "agentPresets" without inject/,
+    'Strict Cordis Proxy must throw on direct access to non-injected service (agentPresets)',
   );
   try {
     await apply(host1.ctx, bootConfig);
@@ -621,12 +645,12 @@ async function runBackendAndSlashGates(tmpDir) {
     assert.ok(host1.events.has('llm/stream'), 'Expected llm/stream middleware (guards / PII) to be attached');
     assert.ok(host1.systemPrompts.length > 0, 'Expected ctx.systemPrompt.context to be registered via inject/get');
 
-    // Enable 1C context always so all managed 1C tools are registered
+    // Enable 1C context always so all managed 1C tools and role presets are registered
     const scopeRes = await invokeRoute(host1.routes, 'POST', '/open-1c-kit/scope', { onecContextMode: 'always' });
     assert.equal(scopeRes.status, 200, `POST /open-1c-kit/scope failed: ${scopeRes.raw}`);
     assert.equal(scopeRes.json?.ok, true);
 
-    // Check required tools registered
+    // Check all 9 required tools registered
     const requiredTools = [
       'onec_read_document',
       'onec_check_xml_integrity',
@@ -636,9 +660,56 @@ async function runBackendAndSlashGates(tmpDir) {
       'onec_kit_help',
       'onec_kit_configure',
       'onec_cr_repo_ops',
+      'onec_cr_sandbox_sync',
     ];
     for (const toolName of requiredTools) {
       assert.ok(host1.tools.has(toolName), `Expected tool "${toolName}" to be registered`);
+    }
+
+    // Check all 6 native DSH role presets registered in ctx.agentPresets with valid @deepseek-ai/dsh-persona prefix
+    const expectedPresetIds = [
+      'open-1c-business-analyst',
+      'open-1c-system-analyst',
+      'open-1c-architect',
+      'open-1c-developer',
+      'open-1c-reviewer',
+      'open-1c-qa',
+    ];
+    for (const presetId of expectedPresetIds) {
+      const preset = host1.agentPresets.get(presetId);
+      assert.ok(preset, `Expected role preset "${presetId}" to be registered in ctx.agentPresets`);
+      assert.ok(Array.isArray(preset.plugins) && preset.plugins.length > 0, `Preset "${presetId}" must declare plugins[]`);
+      const persona = preset.plugins.find((p) => p && p.name === '@deepseek-ai/dsh-persona');
+      const prefix = String(persona?.config?.prefix || '');
+      assert.ok(
+        prefix.trim().length >= 200,
+        `Preset "${presetId}" @deepseek-ai/dsh-persona prefix too short (${prefix.trim().length} chars)`,
+      );
+      assert.match(
+        prefix,
+        /\b(?:onec_lite|onec_check_bsl|onec_read_document|onec_kit_help|onec_stand|onec_bsl)\b/,
+        `Preset "${presetId}" @deepseek-ai/dsh-persona prefix must mention 1C tools`,
+      );
+    }
+
+    // Verify ctx.systemPrompt.context includes the map of all 9 onec_* tools
+    const renderedPrompts = [];
+    for (const provider of host1.systemPrompts) {
+      const res = await provider({
+        sessionId: 'verify-sp-session',
+        session: { id: 'verify-sp-session', cwd: tmpDir },
+        agent: { session: { id: 'verify-sp-session', cwd: tmpDir } },
+        cwd: tmpDir,
+      });
+      if (typeof res === 'string' && res.trim()) renderedPrompts.push(res);
+      else if (Array.isArray(res)) renderedPrompts.push(res.filter(Boolean).join('\n'));
+    }
+    const combinedSystemPrompt = renderedPrompts.join('\n');
+    for (const toolName of requiredTools) {
+      assert.ok(
+        combinedSystemPrompt.includes(toolName),
+        `ctx.systemPrompt.context must include tool "${toolName}" in the 1C tools map`,
+      );
     }
 
     // Initial sessionToggles must be true
@@ -689,7 +760,7 @@ async function runBackendAndSlashGates(tmpDir) {
       'sessionToggles.rustBslEnabled must reset to true on fresh boot (must not persist to disk)',
     );
     console.log(
-      `[4/6] OK: isolated backend runtime gate passed (${host2.routes.size} routes, ${host2.tools.size} tools, sessionToggles reboot reset verified)`,
+      `[4/6] OK: isolated backend runtime gate passed (${host2.routes.size} routes, ${host2.tools.size} tools, ${host2.agentPresets.size} role presets, systemPrompt tools map & sessionToggles reboot reset verified)`,
     );
 
     assert.ok(
@@ -981,7 +1052,7 @@ function buildPopulatedStatusPayload(baselineStatus) {
   return {
     ...(baselineStatus || {}),
     ok: true,
-    pluginVersion: baselineStatus?.pluginVersion || '0.5.0',
+    pluginVersion: baselineStatus?.pluginVersion || '0.5.1',
     sandboxMode: true,
     roles: baselineStatus?.roles || {
       developer: { title: 'Разработчик 1С', description: 'Код BSL, CFE, отладка', skills: ['1c-implement-feature'], cc1cSkills: true },

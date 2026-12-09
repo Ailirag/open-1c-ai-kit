@@ -1,6 +1,6 @@
 {
   "name": "@open-1c-ai/dsh-kit-manager",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "license": "MIT",
   "description": "One-window 1C AI Kit manager for DeepSeek Harness: MCP servers, onec_lite workspaces, Rust bsl-analyzer, 1C runtime guards, CR sandbox, roles, skills, and updates.",

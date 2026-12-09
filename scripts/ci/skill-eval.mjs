@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 /**
- * Clean-room zero-dependency CI validator for open-1c-ai-kit skills, rules, roles, and eval suite.
+ * Clean-room zero-dependency CI validator for open-1c-ai-kit skills, rules, roles, tool coverage, and eval suite.
  *
  * Checks (zero network / zero LLM cost):
  *   1. Every kit/skills/<dir>/SKILL.md has valid YAML frontmatter (name === dir, description.length >= 20).
  *   2. Every relative link (`guides/*.md`, `references/*.md`, `../_references/*.md`, `../*\/guides/*.md`, `scripts/*`)
  *      mentioned in SKILL.md exists on disk.
- *   3. Every skill referenced in kit/roles.json exists, no orphan skills exist, and cc_1c_skill_groups are valid.
- *   4. Every kit/rules/*.md (except README.md) has valid YAML frontmatter with id, title, and triggers.
- *   5. All JS/MJS scripts under kit/skills/<dir>/scripts/ pass `node --check`.
- *   6. All regression cases in scripts/ci/skill-eval-suite.json pass (skill exists, visible to role, keywords, hygiene).
+ *   3. Every role in kit/roles.json has presetId, order, non-empty harnessTools/tools, systemPrompt (>= 150 chars),
+ *      valid cc_1c_skill_groups, all referenced skills exist, and no orphan skills exist.
+ *   4. 100% Tool Coverage Gate: every registered MCP/DSH tool (`bsl_*`, `stand_*`, `onec_*`) is documented in at least
+ *      one role systemPrompt (kit/roles.json) or skill (kit/skills/*\/SKILL.md).
+ *   5. Every kit/rules/*.md (except README.md) has valid YAML frontmatter with id, title, and triggers.
+ *   6. All JS/MJS scripts under kit/skills/<dir>/scripts/ pass `node --check`.
+ *   7. All regression cases in scripts/ci/skill-eval-suite.json pass (skill exists, visible to role, keywords, hygiene).
  *
  * Usage:
  *   node scripts/ci/skill-eval.mjs [--suite <path>] [--out <report.json>] [--extra-denylist <file>]
@@ -26,6 +29,10 @@ const SKILLS_DIR = join(KIT_DIR, 'skills');
 const RULES_DIR = join(KIT_DIR, 'rules');
 const ROLES_PATH = join(KIT_DIR, 'roles.json');
 const DEFAULT_SUITE_PATH = join(__dirname, 'skill-eval-suite.json');
+
+const BSL_SERVER_PY = join(REPO_ROOT, 'mcp', 'onec-bsl-mcp', 'src', 'onec_bsl_mcp', 'server.py');
+const STAND_SERVER_PY = join(REPO_ROOT, 'mcp', 'onec-stand-mcp', 'src', 'onec_stand_mcp', 'server.py');
+const DSH_INDEX_JS = join(REPO_ROOT, 'adapters', 'dsh-plugin', 'index.js');
 
 const ALLOWED_CC1C_GROUPS = new Set(['inspect', 'author', 'db-ops', 'web-ops']);
 const SECRET_RE = /(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._-]{20,})/;
@@ -214,13 +221,39 @@ function validateSkills(skills, extraDenylistRe) {
 function validateRoles(skills) {
   const issues = [];
   if (!existsSync(ROLES_PATH)) {
-    return { ok: false, rolesCount: 0, orphanSkills: [], issues: ['kit/roles.json not found'] };
+    return { ok: false, rolesCount: 0, orphanSkills: [], roles: {}, issues: ['kit/roles.json not found'] };
   }
   const data = JSON.parse(readFileSync(ROLES_PATH, 'utf8'));
   const roles = data?.roles || {};
   const referencedSkills = new Set();
+  const seenPresetIds = new Set();
 
   for (const [roleId, spec] of Object.entries(roles)) {
+    if (typeof spec.presetId !== 'string' || !spec.presetId.trim()) {
+      issues.push(`kit/roles.json: role '${roleId}' missing non-empty 'presetId'`);
+    } else if (seenPresetIds.has(spec.presetId)) {
+      issues.push(`kit/roles.json: role '${roleId}' has duplicate presetId '${spec.presetId}'`);
+    } else {
+      seenPresetIds.add(spec.presetId);
+    }
+
+    if (typeof spec.order !== 'number' || !Number.isFinite(spec.order)) {
+      issues.push(`kit/roles.json: role '${roleId}' missing numeric 'order'`);
+    }
+
+    if (!Array.isArray(spec.harnessTools) || spec.harnessTools.length === 0) {
+      issues.push(`kit/roles.json: role '${roleId}' missing non-empty 'harnessTools' array`);
+    }
+
+    if (!Array.isArray(spec.tools) || spec.tools.length === 0) {
+      issues.push(`kit/roles.json: role '${roleId}' missing non-empty 'tools' array`);
+    }
+
+    const prompt = typeof spec.systemPrompt === 'string' ? spec.systemPrompt.trim() : '';
+    if (prompt.length < 150) {
+      issues.push(`kit/roles.json: role '${roleId}' systemPrompt too short (len=${prompt.length}, min=150)`);
+    }
+
     const roleSkills = Array.isArray(spec.skills) ? spec.skills : [];
     for (const skillName of roleSkills) {
       referencedSkills.add(skillName);
@@ -247,6 +280,83 @@ function validateRoles(skills) {
   }
 
   return { ok: issues.length === 0, rolesCount: Object.keys(roles).length, orphanSkills, roles, issues };
+}
+
+function discoverRegisteredTools() {
+  const bslTools = [];
+  const standTools = [];
+  const dshTools = [];
+  const issues = [];
+
+  if (existsSync(BSL_SERVER_PY)) {
+    const src = readFileSync(BSL_SERVER_PY, 'utf8');
+    for (const m of src.matchAll(/@mcp\.tool\([^)]*\)[\s\r\n]+def\s+(bsl_[a-z0-9_]+)\s*\(/g)) {
+      if (!bslTools.includes(m[1])) bslTools.push(m[1]);
+    }
+  } else {
+    issues.push(`Missing MCP server source: ${BSL_SERVER_PY}`);
+  }
+
+  if (existsSync(STAND_SERVER_PY)) {
+    const src = readFileSync(STAND_SERVER_PY, 'utf8');
+    for (const m of src.matchAll(/@mcp\.tool\([^)]*\)[\s\r\n]+def\s+(stand_[a-z0-9_]+)\s*\(/g)) {
+      if (!standTools.includes(m[1])) standTools.push(m[1]);
+    }
+  } else {
+    issues.push(`Missing MCP server source: ${STAND_SERVER_PY}`);
+  }
+
+  if (existsSync(DSH_INDEX_JS)) {
+    const src = readFileSync(DSH_INDEX_JS, 'utf8');
+    for (const m of src.matchAll(/name\s*:\s*['"](onec_[a-z0-9_]+)['"]/g)) {
+      if (!dshTools.includes(m[1])) dshTools.push(m[1]);
+    }
+  } else {
+    issues.push(`Missing DSH plugin source: ${DSH_INDEX_JS}`);
+  }
+
+  return {
+    bsl: bslTools,
+    stand: standTools,
+    dsh: dshTools,
+    all: [...bslTools, ...standTools, ...dshTools],
+    issues,
+  };
+}
+
+function validateToolCoverage(skills, roles) {
+  const discovered = discoverRegisteredTools();
+  const issues = [...discovered.issues];
+
+  const rolePromptsCorpus = Object.values(roles || {})
+    .map((spec) => String(spec?.systemPrompt || ''))
+    .join('\n');
+  const skillsCorpus = [...skills.values()]
+    .map((s) => String(s?.raw || ''))
+    .join('\n');
+  const combinedCorpus = `${rolePromptsCorpus}\n${skillsCorpus}`;
+
+  const uncoveredTools = [];
+  for (const toolName of discovered.all) {
+    const rx = new RegExp(`\\b${toolName}\\b`);
+    if (!rx.test(combinedCorpus)) {
+      uncoveredTools.push(toolName);
+      issues.push(`Tool coverage gate: registered tool '${toolName}' is not mentioned in any kit/roles.json systemPrompt or kit/skills/*/SKILL.md`);
+    }
+  }
+
+  return {
+    ok: issues.length === 0,
+    registeredTotal: discovered.all.length,
+    coveredTotal: discovered.all.length - uncoveredTools.length,
+    bySource: {
+      bsl: discovered.bsl,
+      stand: discovered.stand,
+      dsh: discovered.dsh,
+    },
+    uncoveredTools,
+    issues,
+  };
 }
 
 function validateRules(extraDenylistRe) {
@@ -298,6 +408,7 @@ export function evaluateSkillSuite(suitePath = DEFAULT_SUITE_PATH, extraDenylist
   const skills = discoverSkills();
   const skillValidation = validateSkills(skills, extraDenylistRe);
   const roleValidation = validateRoles(skills);
+  const toolCoverage = validateToolCoverage(skills, roleValidation.roles);
   const ruleValidation = validateRules(extraDenylistRe);
 
   const suite = JSON.parse(readFileSync(suitePath, 'utf8'));
@@ -362,6 +473,7 @@ export function evaluateSkillSuite(suitePath = DEFAULT_SUITE_PATH, extraDenylist
   const allOk =
     skillValidation.ok
     && roleValidation.ok
+    && toolCoverage.ok
     && ruleValidation.ok
     && passedCases === caseResults.length;
 
@@ -376,6 +488,9 @@ export function evaluateSkillSuite(suitePath = DEFAULT_SUITE_PATH, extraDenylist
       rulesValid: ruleValidation.ok,
       rolesTotal: roleValidation.rolesCount,
       rolesValid: roleValidation.ok,
+      toolsRegisteredTotal: toolCoverage.registeredTotal,
+      toolsCoveredTotal: toolCoverage.coveredTotal,
+      toolCoverageValid: toolCoverage.ok,
       scriptsChecked: skillValidation.checkedScripts.length,
       evalCasesTotal: caseResults.length,
       evalCasesPassed: passedCases,
@@ -384,6 +499,14 @@ export function evaluateSkillSuite(suitePath = DEFAULT_SUITE_PATH, extraDenylist
     validations: {
       skills: { ok: skillValidation.ok, checkedScripts: skillValidation.checkedScripts, issues: skillValidation.issues },
       roles: { ok: roleValidation.ok, orphanSkills: roleValidation.orphanSkills, issues: roleValidation.issues },
+      toolCoverage: {
+        ok: toolCoverage.ok,
+        registeredTotal: toolCoverage.registeredTotal,
+        coveredTotal: toolCoverage.coveredTotal,
+        bySource: toolCoverage.bySource,
+        uncoveredTools: toolCoverage.uncoveredTools,
+        issues: toolCoverage.issues,
+      },
       rules: { ok: ruleValidation.ok, count: ruleValidation.count, issues: ruleValidation.issues },
     },
     results: caseResults,

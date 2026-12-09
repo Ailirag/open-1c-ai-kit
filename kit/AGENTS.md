@@ -16,8 +16,8 @@
 
 1. **Навигация, метаданные и Синтакс-помощник:** сначала `onec_lite` (объекты, реквизиты, граф вызовов, перехваты, справка `.hbk`). При правке локальных файлов выгрузки/расширения сверяй актуальные сигнатуры и перехваты напрямую с локальными файлами (`read`), а `onec_lite` используй для обзора и поиска по всей конфигурации.
 2. **Правка XML / форм / СКД / ролей / CFE и работа с базами:** используй скрипты `cc-1c-skills` вместо ручного редактирования UUID и XML-тегов. Подключённые базы (`.v8-project.json` синхронизируется из `stands.json`) передавай в `db-*` скрипты; пароли передавай только через `-Password $env:<password_env>` из `stand_list()`, не печатая их в чат и не сохраняя в JSON.
-3. **Проверка кода:** после правок `.bsl`/`.os` вызывай `onec_bsl` (`bsl_check_diff`, `bsl_scan_overrides`, `bsl_check_snippet`) или `onec_check_bsl`; при подключённой dev-базе допроверяй применимость и компиляцию конфигурацией/расширением через платформу (`db-cfe-admin check` / `CheckConfig` / `CheckModules`) перед сдачей.
-4. **Проверка на данных тестовой ИБ:** при настроенном стенде вызывай `onec_stand` (`stand_list`, `stand_query`, `stand_exec_bsl` с `rollback=true`).
+3. **Проверка кода и XML:** после правок `.bsl`/`.os` вызывай `onec_bsl` (`bsl_check_diff`, `bsl_check_files`, `bsl_scan_overrides`, `bsl_check_snippet`, а также `bsl_baseline_capture` и `bsl_doctor` для baseline и диагностики анализатора) или `onec_check_bsl`; целостность XML и отсутствие дублей UUID проверяй через `onec_check_xml_integrity`. При подключённой dev-базе допроверяй применимость и компиляцию конфигурацией/расширением через платформу (`db-cfe-admin check` / `CheckConfig` / `CheckModules`) и разбирай протокол через `onec_parse_check_log`.
+4. **Проверка на данных тестовой ИБ:** при настроенном стенде вызывай `onec_stand` (`stand_list`, `stand_health`, `stand_query`, `stand_exec_bsl` с `rollback=true`, `stand_eventlog_tail`, `stand_publish_odata` для OData на dev/test).
 5. **UI и финальная приёмка:** передавай разработчику чёткий чеклист того, что проверено автоматически, а что нужно посмотреть глазами в 1С.
 
 ## Маршрутизация правил (`rules/`)
@@ -50,7 +50,7 @@
 ## Инструменты и слэш-команды DSH (`@open-1c-ai/dsh-kit-manager`)
 
 - **Динамические правила по касанию:** тематические правила из `rules/` и `.dsh/rules/*.md` (с YAML frontmatter `paths`/`keywords`/`tools`/`commands`) подставляются автоматически при обращении к соответствующим файлам, инструментам или формулировкам в чате.
-- **Документы, Хранилище и сборки:** используй `onec_read_document` для чтения `.docx`/`.xlsx`/`.pptx`/`.odt`/`.pdf` без Office/Python, `onec_check_bsl` для проверки BSL и запросов, `onec_build_artifact` / `onec_parse_check_log` для сборки `.epf`/`.erf` и разбора ошибок `CheckConfig`, `onec_cr_repo_ops` / `onec_cr_sandbox_sync` для безопасного цикла Хранилища 1С.
+- **Документы, Хранилище, настройка и сборки:** используй `onec_read_document` для чтения `.docx`/`.xlsx`/`.pptx`/`.odt`/`.pdf` без Office/Python, `onec_check_bsl` для проверки BSL и запросов, `onec_check_xml_integrity` для контроля XML/UUID, `onec_build_artifact` / `onec_parse_check_log` для сборки `.epf`/`.erf`/`.cfe` и разбора ошибок `CheckConfig`, `onec_cr_repo_ops` / `onec_cr_sandbox_sync` для безопасного цикла Хранилища 1С, а `onec_kit_help` / `onec_kit_configure` — для диагностики и интерактивной настройки среды.
 - **Команды в чате:** `/help-1c` (диагностика среды без секретов), `/receipt` (HTML-акт приёмки с SHA-256 и JUnit), `/bsl-guard`, `/pii`, `/opsx-propose`, `/1c-mode`, `/cr-profile`.
 
 ## Дисциплина доказательств
