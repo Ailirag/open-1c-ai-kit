@@ -1,12 +1,57 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 
 /**
  * Clean-room MIT Evidence Ledger & Acceptance Receipt (/receipt html) with native JUnit XML support.
- * Ties verification PASS claims to actual SHA-256 digests of modified files on disk,
+ * Ties verification PASS claims strictly to explicitly covered files and pre-check SHA-256 digests,
+ * rejects degraded/skipped/background/zero-file/partial-scope false PASS claims,
  * detects STALE files modified after verification, and renders a self-contained HTML report.
  */
+
+const BSL_EXTS = new Set(['.bsl', '.os']);
+
+/** Explicit allowlist of tools allowed to record verification evidence (no greedy regex). */
+export const VERIFICATION_TOOLS = new Set([
+  'onec_check_bsl',
+  'onec_check_xml_integrity',
+  'onec_build_artifact',
+  'onec_run_tests',
+  'onec_run_vanessa',
+]);
+
+const BUILD_CHECK_ACTIONS = new Set([
+  'check_config',
+  'check-config',
+  'check_integrity',
+]);
+
+function safeStr(v) {
+  return typeof v === 'string' ? v : '';
+}
+
+function safeNum(v, fallback = 0) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
+  return fallback;
+}
+
+export function resolveEvidencePath(rawPath, sessionCwd = '') {
+  const clean = safeStr(rawPath).trim();
+  if (!clean) return '';
+  if (isAbsolute(clean)) return resolve(clean);
+  const base = safeStr(sessionCwd).trim();
+  if (!base) return '';
+  return resolve(base, clean);
+}
+
+function normalizePathKey(absPath) {
+  const clean = resolve(String(absPath || ''));
+  return process.platform === 'win32' ? clean.toLowerCase() : clean;
+}
 
 export function sha256File(filePath) {
   if (!filePath || !existsSync(filePath)) return '';
@@ -68,7 +113,7 @@ export function parseJunitXml(xmlText) {
     if (failM) {
       status = 'failed';
       const fAttrs = parseXmlAttrs(failM[2]);
-      message = [fAttrs.message || '', decodeXml(failM[3] || '').trim()].filter(Boolean).join('\n').slice(0, 800);
+      message = [fAttrs.message || fAttrs.type || '', decodeXml(failM[3] || '').trim()].filter(Boolean).join('\n').slice(0, 800);
     } else if (skipM) {
       status = 'skipped';
       const sAttrs = parseXmlAttrs(skipM[1]);
@@ -92,8 +137,172 @@ export function parseJunitXml(xmlText) {
     passed,
     failed,
     skipped,
-    ok: cases.length > 0 && failed === 0,
+    ok: cases.length > 0 && failed === 0 && passed > 0,
     cases,
+  };
+}
+
+/**
+ * Pure extractor: maps a tool execution result to a structured EvidenceLedger.recordCheck payload,
+ * or returns `null` if the tool/action is not eligible to record verification evidence.
+ */
+export function evaluateToolEvidence(toolName, args, result, { sessionCwd = '', resolvePath = null } = {}) {
+  const name = safeStr(toolName).trim();
+  if (!VERIFICATION_TOOLS.has(name)) return null;
+
+  const safeArgs = args && typeof args === 'object' ? args : {};
+  const val = result && typeof result === 'object'
+    ? (result.value && typeof result.value === 'object' ? result.value : result)
+    : {};
+  const isErr = Boolean(result?.isError || val.ok !== true || result?.ok === false);
+  const ok = !isErr && val.ok === true;
+
+  const isBackground = Boolean(
+    val.background === true
+    || val.inProgress === true
+    || val.status === 'in_progress'
+    || val.status === 'running'
+    || (val.dshJobId && !val.finishedAt && val.status !== 'completed'),
+  );
+  const isSkipped = Boolean(val.skipped === true);
+  const isDegraded = Boolean(
+    val.degraded === true
+    || val.bslCheckDegraded === true
+    || val.blocked === true
+    || (val.verified === false && !isSkipped),
+  );
+
+  const resolveCandidate = (p) => {
+    const raw = safeStr(p).trim();
+    if (!raw) return '';
+    if (typeof resolvePath === 'function') {
+      try {
+        const r = resolvePath(raw);
+        if (typeof r === 'string' && r.trim()) return resolve(r);
+      } catch {
+        // fallback below
+      }
+    }
+    return resolveEvidencePath(raw, sessionCwd);
+  };
+
+  if (name === 'onec_build_artifact') {
+    const action = (safeStr(safeArgs.action) || safeStr(val.action)).trim().toLowerCase();
+    if (!BUILD_CHECK_ACTIONS.has(action)) return null;
+    const explicitFiles = Array.isArray(val.checkedFiles)
+      ? val.checkedFiles.map(resolveCandidate).filter(Boolean)
+      : [];
+    const problemErrors = Array.isArray(val.problems)
+      ? val.problems.filter((p) => String(p?.severity || '').toLowerCase() === 'error').length
+      : 0;
+    return {
+      tool: name,
+      ok: ok && problemErrors === 0,
+      skipped: isSkipped,
+      degraded: isDegraded,
+      background: isBackground,
+      scope: 'files',
+      coveredFiles: explicitFiles,
+      checkedFileHashes: val.checkedFileHashes && typeof val.checkedFileHashes === 'object' ? val.checkedFileHashes : null,
+      summary: `${action} (${safeStr(val.engine) || 'platform'}): ${ok && problemErrors === 0 ? 'OK' : `FAILED (${problemErrors} err)`}`.slice(0, 160),
+    };
+  }
+
+  if (name === 'onec_check_xml_integrity') {
+    const explicitFiles = Array.isArray(val.checkedFiles)
+      ? val.checkedFiles.map(resolveCandidate).filter(Boolean)
+      : [];
+    const errors = safeNum(val.errorCount, Array.isArray(val.errors) ? val.errors.length : 0);
+    return {
+      tool: name,
+      ok: ok && errors === 0,
+      skipped: isSkipped,
+      degraded: isDegraded,
+      background: isBackground,
+      scope: 'files',
+      coveredFiles: explicitFiles,
+      checkedFileHashes: val.checkedFileHashes && typeof val.checkedFileHashes === 'object' ? val.checkedFileHashes : null,
+      summary: `XML integrity: errors=${errors}, warnings=${safeNum(val.warningCount, 0)}`,
+    };
+  }
+
+  if (name === 'onec_run_tests' || name === 'onec_run_vanessa') {
+    const rawTotal = val.total ?? val.testsTotal ?? val.scenariosTotal ?? val.report?.total;
+    const testsTotal = safeNum(rawTotal, 0);
+    const rawSkipped = val.skipped ?? val.testsSkipped ?? val.report?.skipped;
+    const testsSkippedCount = safeNum(rawSkipped, 0);
+    const rawPassed = val.passed ?? val.testsPassedCount ?? val.report?.passed;
+    const testsPassedCount = (rawPassed !== undefined && rawPassed !== null)
+      ? safeNum(rawPassed, 0)
+      : (val.testsPassed === true ? Math.max(0, testsTotal - testsSkippedCount) : 0);
+    const allSkipped = testsTotal > 0 && testsPassedCount === 0 && testsSkippedCount >= testsTotal;
+    const testsPassed = val.testsPassed === true && testsPassedCount > 0 && !allSkipped;
+    const explicitFiles = Array.isArray(val.checkedFiles)
+      ? val.checkedFiles.map(resolveCandidate).filter(Boolean)
+      : (Array.isArray(val.coveredFiles) ? val.coveredFiles.map(resolveCandidate).filter(Boolean) : []);
+    return {
+      tool: name,
+      ok: ok && testsPassed && testsTotal > 0,
+      skipped: isSkipped || allSkipped,
+      degraded: isDegraded,
+      background: isBackground,
+      scope: 'files',
+      coveredFiles: explicitFiles,
+      checkedFileHashes: val.checkedFileHashes && typeof val.checkedFileHashes === 'object' ? val.checkedFileHashes : null,
+      testsPassed,
+      testsTotal,
+      testsPassedCount,
+      summary: (safeStr(val.summary) || safeStr(safeArgs.filter) || safeStr(safeArgs.scenario)).slice(0, 160),
+    };
+  }
+
+  // onec_check_bsl
+  const filesChecked = typeof val.filesChecked === 'number' && Number.isFinite(val.filesChecked) ? val.filesChecked : null;
+  const hasExplicitCheckedFilesArray = Array.isArray(val.checkedFiles);
+  const hasExplicitCheckSignal = Boolean(
+    (typeof filesChecked === 'number' && filesChecked > 0)
+    || (hasExplicitCheckedFilesArray && val.checkedFiles.length > 0),
+  );
+  // Partial / diff-scoped checks MUST NOT certify the entire file as VERIFIED.
+  const resultScope = safeStr(val.scope).trim().toLowerCase();
+  const requestedScope = safeStr(safeArgs.scope).trim().toLowerCase();
+  const isPartialScope = Boolean(
+    val.partialScope === true
+    || safeStr(val.checkLevel).toLowerCase() === 'scoped'
+    || (resultScope && resultScope !== 'full')
+    || (requestedScope && requestedScope !== 'full' && !safeStr(val.scopeFallback))
+    || safeStr(safeArgs.lines).trim().length > 0
+    || (typeof val.outOfScopeCount === 'number' && val.outOfScopeCount > 0),
+  );
+  const hasUnscopedErrors = typeof val.fullErrorsCount === 'number' && val.fullErrorsCount > 0;
+
+  let coveredFiles = [];
+  if (!isPartialScope && !hasUnscopedErrors && hasExplicitCheckSignal) {
+    if (hasExplicitCheckedFilesArray) {
+      coveredFiles = val.checkedFiles
+        .map(resolveCandidate)
+        .filter((p) => p && BSL_EXTS.has(extname(p).toLowerCase()));
+    } else if (safeStr(safeArgs.path) || safeStr(val.resolvedPath) || safeStr(val.targetPath) || safeStr(val.path)) {
+      const preferred = safeStr(val.resolvedPath) || safeStr(val.targetPath) || safeStr(val.path);
+      const resolved = preferred ? resolveCandidate(preferred) : resolveCandidate(safeArgs.path);
+      if (resolved && BSL_EXTS.has(extname(resolved).toLowerCase())) {
+        coveredFiles = [resolved];
+      }
+    }
+  }
+
+  return {
+    tool: name,
+    ok: ok && hasExplicitCheckSignal && !hasUnscopedErrors,
+    skipped: isSkipped,
+    degraded: isDegraded,
+    background: isBackground,
+    partialScope: isPartialScope,
+    scope: isPartialScope ? 'partial' : 'files',
+    coveredFiles,
+    checkedFileHashes: val.checkedFileHashes && typeof val.checkedFileHashes === 'object' ? val.checkedFileHashes : null,
+    filesChecked,
+    summary: `BSL (${safeStr(val.checkLevel) || 'full'}): errors=${safeNum(val.errorsCount, 0)}, warnings=${safeNum(val.warningsCount, 0)}, files=${filesChecked ?? coveredFiles.length}`.slice(0, 160),
   };
 }
 
@@ -110,17 +319,18 @@ export class EvidenceLedger {
       this.#sessions.set(key, {
         sessionId: key,
         startedAt: new Date().toISOString(),
-        files: new Map(), // absPath -> { path, lastModifiedAt, lastRecordedSha256, bytes, note, verifiedSha256, verifiedBy, verifiedAt }
-        checks: [], // { at, tool, ok, status, summary, details, fileHashes }
+        files: new Map(), // normalizedKey -> { path, lastModifiedAt, lastRecordedSha256, bytes, note, verifiedSha256, verifiedBy, verifiedAt }
+        checks: [], // { at, tool, ok, effectivePass, status, skipped, degraded, background, toctouMismatch, missingPreHash, scope, coveredCount, summary, details, fileHashes }
         junitSuites: [],
       });
     }
     return this.#sessions.get(key);
   }
 
-  recordModifiedFile(sessionId, filePath, { note = '' } = {}) {
-    const absPath = resolve(String(filePath || ''));
+  recordModifiedFile(sessionId, filePath, { note = '', cwd = '' } = {}) {
+    const absPath = resolveEvidencePath(filePath, cwd) || (filePath && isAbsolute(String(filePath)) ? resolve(String(filePath)) : resolve(String(filePath || '')));
     if (!absPath || !existsSync(absPath)) return null;
+    const key = normalizePathKey(absPath);
     const st = this.#ensure(sessionId);
     let sha = '';
     let bytes = 0;
@@ -131,7 +341,7 @@ export class EvidenceLedger {
     } catch {
       sha = '';
     }
-    const prev = st.files.get(absPath) || { path: absPath, verifiedSha256: '', verifiedBy: '', verifiedAt: '' };
+    const prev = st.files.get(key) || { path: absPath, verifiedSha256: '', verifiedBy: '', verifiedAt: '' };
     const nextEntry = {
       ...prev,
       path: absPath,
@@ -140,7 +350,7 @@ export class EvidenceLedger {
       lastModifiedAt: new Date().toISOString(),
       lastRecordedSha256: sha,
     };
-    st.files.set(absPath, nextEntry);
+    st.files.set(key, nextEntry);
     return nextEntry;
   }
 
@@ -149,28 +359,120 @@ export class EvidenceLedger {
     return this.recordModifiedFile(sessionId, filePath, opts);
   }
 
-  recordCheck(sessionId, { tool, ok, status, summary = '', details = '' } = {}) {
+  getModifiedFiles(sessionId) {
+    const key = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!key) return [];
+    const st = this.#sessions.get(key);
+    if (!st) return [];
+    return Array.from(st.files.values()).map((f) => f.path).filter(Boolean);
+  }
+
+  recordCheck(sessionId, payload = {}) {
+    const p = payload && typeof payload === 'object' ? payload : {};
+    const {
+      tool,
+      ok,
+      status,
+      skipped = false,
+      degraded = false,
+      background = false,
+      partialScope = false,
+      scope = 'files',
+      coveredFiles = [],
+      checkedFileHashes = null,
+      filesChecked = null,
+      testsPassed = undefined,
+      testsTotal = undefined,
+      testsPassedCount = undefined,
+      summary = '',
+      details = '',
+      cwd = '',
+    } = p;
     const st = this.#ensure(sessionId);
     const isOk = ok !== undefined
-      ? Boolean(ok)
-      : String(status || 'passed').toLowerCase() === 'passed';
-    const normalizedStatus = status ? String(status) : (isOk ? 'passed' : 'failed');
-    const fileHashes = {};
-    const nowIso = new Date().toISOString();
-    for (const [p, entry] of st.files.entries()) {
-      const curSha = sha256File(p);
-      fileHashes[p] = curSha;
-      if (isOk && curSha) {
-        entry.verifiedSha256 = curSha;
-        entry.verifiedBy = String(tool || 'check');
-        entry.verifiedAt = nowIso;
+      ? ok === true
+      : String(status || '').toLowerCase() === 'passed';
+    const isSkipped = Boolean(skipped);
+    const isDegraded = Boolean(degraded);
+    const isBackground = Boolean(background);
+    const isPartial = Boolean(partialScope) || String(scope || 'files') !== 'files';
+    const zeroFiles = typeof filesChecked === 'number' && filesChecked === 0;
+    const testsNotPassed = (testsPassed !== undefined && testsPassed !== true)
+      || (typeof testsTotal === 'number' && testsTotal === 0)
+      || (typeof testsPassedCount === 'number' && testsPassedCount <= 0);
+    const effectivePass = isOk && !isSkipped && !isDegraded && !isBackground && !isPartial && !zeroFiles && !testsNotPassed;
+
+    const coveredKeys = new Set();
+    if (Array.isArray(coveredFiles)) {
+      for (const fp of coveredFiles) {
+        const resolved = resolveEvidencePath(fp, cwd) || (fp && isAbsolute(String(fp)) ? resolve(String(fp)) : '');
+        if (resolved) coveredKeys.add(normalizePathKey(resolved));
       }
     }
+
+    const preHashesByKey = new Map();
+    if (checkedFileHashes && typeof checkedFileHashes === 'object') {
+      for (const [fp, sha] of Object.entries(checkedFileHashes)) {
+        const resolved = resolveEvidencePath(fp, cwd) || (fp && isAbsolute(String(fp)) ? resolve(String(fp)) : '');
+        if (resolved && typeof sha === 'string' && sha) {
+          preHashesByKey.set(normalizePathKey(resolved), sha);
+        }
+      }
+    }
+
+    const fileHashes = {};
+    let toctouMismatch = false;
+    let missingPreHash = false;
+    const nowIso = new Date().toISOString();
+
+    const hasPreHashMap = checkedFileHashes !== null && checkedFileHashes !== undefined && typeof checkedFileHashes === 'object';
+    for (const [key, entry] of st.files.entries()) {
+      const curSha = sha256File(entry.path);
+      fileHashes[entry.path] = curSha;
+      if (!effectivePass || !curSha) continue;
+      // Only explicitly covered files are verified (no workspace-wide auto-certification).
+      if (!coveredKeys.has(key)) continue;
+
+      if (hasPreHashMap) {
+        // Strict TOCTOU check when caller provides pre-check SHA-256 digests.
+        if (!preHashesByKey.has(key)) {
+          missingPreHash = true;
+          continue;
+        }
+        const preSha = preHashesByKey.get(key);
+        if (preSha !== curSha) {
+          toctouMismatch = true;
+          entry.verifiedSha256 = preSha;
+          entry.verifiedBy = String(tool || 'check');
+          entry.verifiedAt = nowIso;
+          continue;
+        }
+      }
+      entry.verifiedSha256 = curSha;
+      entry.verifiedBy = String(tool || 'check');
+      entry.verifiedAt = nowIso;
+    }
+
+    const finalEffectivePass = effectivePass && !toctouMismatch && !missingPreHash
+      && (coveredKeys.size > 0 || (testsPassed === true && safeNum(testsPassedCount, 0) > 0));
+    const normalizedStatus = status
+      ? String(status)
+      : (isBackground ? 'running' : isSkipped ? 'skipped' : isDegraded ? 'degraded' : toctouMismatch ? 'stale' : finalEffectivePass ? 'passed' : 'failed');
+
     st.checks.push({
       at: nowIso,
       tool: String(tool || 'check'),
       ok: isOk,
+      effectivePass: finalEffectivePass,
       status: normalizedStatus,
+      skipped: isSkipped,
+      degraded: isDegraded,
+      background: isBackground,
+      partialScope: isPartial,
+      toctouMismatch,
+      missingPreHash,
+      scope: String(scope || 'files'),
+      coveredCount: coveredKeys.size,
       summary: String(summary || '').slice(0, 400),
       details: String(details || '').slice(0, 1200),
       fileHashes,
@@ -201,9 +503,14 @@ export class EvidenceLedger {
     return latestId;
   }
 
-  buildSnapshot(sessionId = 'default', { junitPaths = [], title = '', taskKey = '', fallbackLatest = true } = {}) {
-    let resolvedSid = String(sessionId || 'default').trim() || 'default';
-    if (fallbackLatest && resolvedSid === 'default') {
+  buildSnapshot(sessionId = 'default', opts = {}) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const { junitPaths = [], title = '', taskKey = '' } = o;
+    const rawSid = String(sessionId || '').trim();
+    const isDefaultRequest = !rawSid || rawSid === 'default';
+    const fallbackLatest = o.fallbackLatest !== undefined ? Boolean(o.fallbackLatest) : isDefaultRequest;
+    let resolvedSid = rawSid || 'default';
+    if (fallbackLatest && isDefaultRequest) {
       const def = this.#sessions.get('default');
       if (!def || (def.files.size === 0 && def.checks.length === 0 && def.junitSuites.length === 0)) {
         const latest = this.getLatestActiveSessionId();
@@ -213,13 +520,17 @@ export class EvidenceLedger {
     const st = this.#ensure(resolvedSid);
     const files = [];
     let staleFilesCount = 0;
+    let unverifiedFilesCount = 0;
 
-    for (const [p, entry] of st.files.entries()) {
+    for (const entry of st.files.values()) {
+      const p = entry.path;
       const diskSha = sha256File(p);
       const exists = Boolean(diskSha);
       const isVerified = Boolean(entry.verifiedSha256 && diskSha && entry.verifiedSha256 === diskSha);
       const isStale = Boolean(entry.verifiedSha256 && diskSha && entry.verifiedSha256 !== diskSha);
+      const isUnverified = !isVerified && !isStale;
       if (isStale) staleFilesCount += 1;
+      if (isUnverified) unverifiedFilesCount += 1;
       files.push({
         path: p,
         name: basename(p),
@@ -230,6 +541,7 @@ export class EvidenceLedger {
         shortSha: diskSha ? diskSha.slice(0, 12) : '—',
         verified: isVerified,
         stale: isStale,
+        unverified: isUnverified,
         verifiedSha256: entry.verifiedSha256 || '',
         verifiedBy: entry.verifiedBy || '',
         verifiedAt: entry.verifiedAt || '',
@@ -249,13 +561,25 @@ export class EvidenceLedger {
       }
     }
 
-    const checksPassed = st.checks.filter((c) => c.ok).length;
-    const checksFailed = st.checks.filter((c) => !c.ok).length;
+    const checksPassed = st.checks.filter((c) => c.effectivePass).length;
+    const checksFailed = st.checks.filter((c) => !c.ok && !c.skipped && !c.background && !c.degraded).length;
+    const checksSkipped = st.checks.filter((c) => c.skipped).length;
+    const checksDegraded = st.checks.filter((c) => c.degraded).length;
+    const verifiedFilesCount = files.filter((f) => f.verified).length;
     const junitFailed = junitReports.reduce((sum, r) => sum + r.failed, 0);
+    const junitPassed = junitReports.reduce((sum, r) => sum + r.passed, 0);
     const junitTotal = junitReports.reduce((sum, r) => sum + r.total, 0);
-    const overallStatus = (checksFailed > 0 || junitFailed > 0)
-      ? 'FAILED'
-      : (staleFilesCount > 0 ? 'STALE' : (st.checks.length > 0 || junitTotal > 0 ? 'VERIFIED' : 'UNVERIFIED'));
+
+    let overallStatus = 'VERIFIED';
+    if (checksFailed > 0 || junitFailed > 0) {
+      overallStatus = 'FAILED';
+    } else if (staleFilesCount > 0) {
+      overallStatus = 'STALE';
+    } else if (files.length > 0 && unverifiedFilesCount > 0) {
+      overallStatus = 'UNVERIFIED';
+    } else if (checksPassed === 0 && junitPassed === 0) {
+      overallStatus = 'UNVERIFIED';
+    }
 
     return {
       generatedAt: new Date().toISOString(),
@@ -266,12 +590,17 @@ export class EvidenceLedger {
       overallStatus,
       summary: {
         filesCount: files.length,
+        verifiedFilesCount,
         staleFilesCount,
+        unverifiedFilesCount,
         checksCount: st.checks.length,
         checksPassed,
         checksFailed,
+        checksSkipped,
+        checksDegraded,
         junitSuitesCount: junitReports.length,
         junitTotal,
+        junitPassed,
         junitFailed,
       },
       files,
@@ -320,13 +649,28 @@ export function renderEvidenceReceiptHtml(snapshot) {
     : '<tr><td colspan="4" class="muted">Файлы в этой сессии не изменялись.</td></tr>';
 
   const checkRows = checksList.length > 0
-    ? checksList.map((c) => `
+    ? checksList.map((c) => {
+      const pill = c.background
+        ? '<span class="pill warn">BG</span>'
+        : c.skipped
+          ? '<span class="pill warn">SKIP</span>'
+          : c.degraded
+            ? '<span class="pill warn">DEGRADED</span>'
+            : c.toctouMismatch
+              ? '<span class="pill warn">STALE</span>'
+              : c.partialScope
+                ? '<span class="pill warn">PARTIAL</span>'
+                : (c.effectivePass ?? c.ok)
+                  ? '<span class="pill ok">PASS</span>'
+                  : '<span class="pill err">FAIL</span>';
+      return `
       <tr>
         <td>${escapeHtml(String(c.at || '').replace('T', ' ').slice(0, 19))}</td>
         <td><code>${escapeHtml(c.tool)}</code></td>
-        <td>${(c.ok !== undefined ? c.ok : c.status === 'passed') ? '<span class="pill ok">PASS</span>' : '<span class="pill err">FAIL</span>'}</td>
+        <td>${pill}</td>
         <td>${escapeHtml(c.summary || '—')}</td>
-      </tr>`).join('')
+      </tr>`;
+    }).join('')
     : '<tr><td colspan="4" class="muted">Проверки (BSL / CheckConfig / Stand) ещё не запускались.</td></tr>';
 
   const junitHtml = junitList.length > 0

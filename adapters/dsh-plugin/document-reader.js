@@ -539,17 +539,18 @@ function parsePdfBuffer(buf, { maxChars = 40000 } = {}) {
   const text = collected.join('\n\n').trim();
   const isLikelyScan = text.length < 30;
   const truncated = text.length > maxChars;
-  return {
+  const res = {
     format: 'pdf',
     isLikelyScan,
-    hint: isLikelyScan
-      ? 'Текстовый слой PDF почти пуст (возможно, это скан или нестандартная кодировка шрифтов). Для распознавания сканированных страниц требуется OCR.'
-      : undefined,
     truncated,
     totalChars: text.length,
     chars: text.length,
     text: truncated ? `${text.slice(0, maxChars)}\n\n... [обрезано]` : text,
   };
+  if (isLikelyScan) {
+    res.hint = 'Текстовый слой PDF почти пуст (возможно, это скан или нестандартная кодировка шрифтов). Для распознавания сканированных страниц требуется OCR.';
+  }
+  return res;
 }
 
 export function readOfficeOrPdfDocument(filePath, { sheet = '', maxRows = 150, maxChars = 40000 } = {}) {

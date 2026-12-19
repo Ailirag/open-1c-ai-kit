@@ -910,10 +910,20 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.cc_skills_dir), deps_cfg["dependencies"]["cc_1c_skills"]["branch"], fetch=False
         ).get("sha", "")
 
+    kit_version = "0.5.2"
+    try:
+        pkg_path = kit_root / "adapters" / "dsh-plugin" / "package.json"
+        if pkg_path.is_file():
+            pkg_ver = str(json.loads(pkg_path.read_text(encoding="utf-8")).get("version") or "").strip()
+            if pkg_ver:
+                kit_version = pkg_ver
+    except Exception:
+        pass
+
     manifest = {
         **existing_manifest,
         "kit": "open-1c-ai-kit",
-        "version": "0.3.0",
+        "version": kit_version,
         "clients": clients,
         "roles": role_sel["roles"],
         "deps": deps_shas,

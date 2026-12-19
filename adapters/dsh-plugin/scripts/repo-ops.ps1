@@ -5,7 +5,7 @@
 #>
 param(
   [Parameter(Mandatory = $true)]
-  [ValidateSet('status', 'history', 'diff', 'lock', 'update', 'commit', 'unlock', 'dump', 'dump-files', 'load-files')]
+  [ValidateSet('status', 'history', 'diff', 'lock', 'update', 'commit', 'unlock', 'dump', 'dump-files', 'load-files', 'update-db')]
   [string]$Operation,
 
   [Parameter(Mandatory = $true)]
@@ -40,11 +40,13 @@ param(
   [switch]$SkipRepo,
   [switch]$FullImport,
   [switch]$Force,
+  [switch]$ClearCache,
   [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+# In headless / non-console background spawns, PowerShell 5.1 throws Invalid Handle on [Console]::OutputEncoding.
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
 $ibPwd = [string]$env:ONEC_IB_PASSWORD
 $repoPwd = [string]$env:ONEC_CR_REPO_PASSWORD
@@ -87,8 +89,8 @@ if ($Files) {
   }
 }
 
-if ($SkipRepo -and $Operation -notin @('load-files', 'dump-files')) {
-  throw "Switch -SkipRepo is only allowed for operations 'load-files' and 'dump-files' (detached Base B sandbox)."
+if ($SkipRepo -and $Operation -notin @('load-files', 'dump-files', 'update-db')) {
+  throw "Switch -SkipRepo is only allowed for operations 'load-files', 'dump-files' and 'update-db' (detached Base B sandbox)."
 }
 if (-not $SkipRepo -and -not $RepoAddress) {
   throw "Operation '$Operation' requires -RepoAddress."
@@ -252,8 +254,13 @@ try {
         if ($Extension) { $paramTokens += @('-Extension', (Quote-1cArg $Extension)) }
       }
     }
+    'update-db' {
+      $paramTokens += '/UpdateDBCfg'
+      if ($Extension) { $paramTokens += @('-Extension', (Quote-1cArg $Extension)) }
+    }
   }
 
+  if ($ClearCache) { $paramTokens += '/ClearCache' }
   $paramTokens += @('/DisableStartupDialogs', '/DisableStartupMessages', '/Out', (Quote-1cArg $logFile), '/DumpResult', (Quote-1cArg $dumpResultFile))
   $joinedArgs = ($paramTokens -join ' ')
 
@@ -283,33 +290,33 @@ try {
 
   $proc = $null
   $jobStartedAt = (Get-Date).ToUniversalTime().ToString('o')
+  # PowerShell writes its own status exclusively to "<JobFile>.ps.json" to eliminate
+  # read-modify-rename races with Node.js on Windows.
+  $script:psJobState = @{}
   function Write-JobState([hashtable]$Patch) {
     if (-not $JobFile) { return }
-    try {
-      $parent = Split-Path -Parent $JobFile
-      if ($parent -and -not (Test-Path $parent)) {
-        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    foreach ($k in $Patch.Keys) {
+      $script:psJobState[$k] = $Patch[$k]
+    }
+    $psStateFile = "$JobFile.ps.json"
+    $lastErr = ''
+    for ($attempt = 1; $attempt -le 10; $attempt++) {
+      try {
+        $parent = Split-Path -Parent $psStateFile
+        if ($parent -and -not (Test-Path $parent)) {
+          New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        $tmpJob = "$psStateFile.tmp.$PID"
+        $json = ($script:psJobState | ConvertTo-Json -Depth 10 -Compress)
+        [System.IO.File]::WriteAllText($tmpJob, $json, (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmpJob -Destination $psStateFile -Force -ErrorAction Stop
+        return
+      } catch {
+        $lastErr = $_.Exception.Message
+        Start-Sleep -Milliseconds (50 * $attempt)
       }
-      $obj = @{}
-      if (Test-Path $JobFile) {
-        try {
-          $raw = [System.IO.File]::ReadAllText($JobFile, [System.Text.Encoding]::UTF8)
-          $parsed = $raw | ConvertFrom-Json
-          if ($parsed) {
-            foreach ($prop in $parsed.PSObject.Properties) {
-              $obj[$prop.Name] = $prop.Value
-            }
-          }
-        } catch { }
-      }
-      foreach ($k in $Patch.Keys) {
-        $obj[$k] = $Patch[$k]
-      }
-      $tmpJob = "$JobFile.tmp.$PID"
-      $json = ($obj | ConvertTo-Json -Depth 10 -Compress)
-      [System.IO.File]::WriteAllText($tmpJob, $json, (New-Object System.Text.UTF8Encoding($false)))
-      Move-Item -Path $tmpJob -Destination $JobFile -Force
-    } catch { }
+    }
+    [Console]::Error.WriteLine("ONEC_CR_JOB_STATE_WRITE_FAILED: failed to write job state to $psStateFile ($lastErr)")
   }
 
   if (-not ("OnecWinProbe" -as [type])) {
@@ -483,6 +490,24 @@ public static class OnecWinProbe {
     if ($loadErr.Success) {
       $effExit = 4
       $failReason = "1cv8.exe завершился с кодом 0, но в журнале загрузки есть ошибка: $($loadErr.Value.Trim())"
+    }
+  }
+  # Full/incremental dump-files (without -files) must produce Configuration.xml; otherwise 1cv8 exported nothing
+  if ($effExit -eq 0 -and $Operation -eq 'dump-files' -and $fileList.Count -eq 0 -and -not $DryRun) {
+    if (-not (Test-Path -LiteralPath (Join-Path $OutputPath 'Configuration.xml'))) {
+      $effExit = 5
+      $failReason = "1cv8.exe завершился с кодом 0, но выгрузка пуста: в «$OutputPath» нет Configuration.xml. XML не выгружен (проверьте, что Конфигуратор Базы А не занят другим процессом и у пользователя 1С есть роль «Администратор»)."
+      if (Test-Path -LiteralPath (Join-Path $OutputPath 'ConfigDumpInfo.xml')) {
+        $failReason += " В папке остался ConfigDumpInfo.xml от прерванной выгрузки, поэтому 1С выполняла инкрементальную выгрузку (-update) поверх неполной папки: удалите ConfigDumpInfo.xml и повторите выгрузку."
+      }
+    }
+  }
+  # Fatal 1C errors that may still exit 0 on load-files / update-db
+  if ($effExit -eq 0 -and $Operation -in @('load-files', 'update-db') -and $logText) {
+    $fatalErr = [regex]::Match($logText, '(?im)^.*(?:Нарушена целостность структуры конфигурации|редактирование объекта метаданных.*запрещено|требуется разблокировать все объекты|Длина ключа индекса превышает).*$')
+    if ($fatalErr.Success) {
+      $effExit = 4
+      $failReason = "1cv8.exe завершился с кодом 0, но в журнале есть ошибка: $($fatalErr.Value.Trim())"
     }
   }
 

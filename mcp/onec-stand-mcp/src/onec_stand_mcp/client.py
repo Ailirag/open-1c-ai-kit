@@ -69,7 +69,7 @@ def list_stands() -> dict:
             "workspace": str(entry.get("workspace") or "").strip(),
             "user": str(entry.get("user") or "").strip(),
             "password_env": str(entry.get("password_env") or "").strip(),
-            "allow_write": bool(entry.get("allow_write")),
+            "allow_write": entry.get("allow_write") is True,
             "default": sid == default_id,
         })
     env_url = os.environ.get("ONEC_STAND_URL", "").strip().rstrip("/")
@@ -137,7 +137,7 @@ class StandConfig:
             if isinstance(selected, dict):
                 pw_env = str(selected.get("password_env") or "").strip()
                 pw = os.environ.get(pw_env, "") if pw_env else os.environ.get("ONEC_STAND_PASSWORD", "")
-                effective_allow_write = allow_write or bool(selected.get("allow_write"))
+                effective_allow_write = allow_write or (selected.get("allow_write") is True)
                 return cls(
                     url=str(selected.get("url") or "").strip().rstrip("/"),
                     role=str(selected.get("role") or "dev").strip().lower(),

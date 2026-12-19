@@ -903,12 +903,23 @@ test('evidence-receipt: verifiedSha256, STALE detection, overallStatus, getLates
     assert.equal(sUnverified.files[0].verified, false);
     assert.equal(sUnverified.files[0].stale, false);
 
-    // Passing check binds verifiedSha256/verifiedBy/verifiedAt -> VERIFIED
-    ledger.recordCheck('sess-active', { tool: 'bsl-analyzer', ok: true, summary: '0 errors' });
+    // Unscoped check without coveredFiles must NOT falsely verify modified files (P0-01 anti-false-PASS)
+    ledger.recordCheck('sess-active', { tool: 'onec_check_bsl', ok: true, summary: 'unscoped check' });
+    const sStillUnverified = ledger.buildSnapshot('sess-active');
+    assert.equal(sStillUnverified.overallStatus, 'UNVERIFIED');
+    assert.equal(sStillUnverified.files[0].verified, false);
+
+    // Passing check with explicit coveredFiles binds verifiedSha256/verifiedBy/verifiedAt -> VERIFIED
+    ledger.recordCheck('sess-active', {
+      tool: 'onec_check_bsl',
+      ok: true,
+      coveredFiles: [sampleFile],
+      summary: '0 errors',
+    });
     const sVerified = ledger.buildSnapshot('sess-active');
     assert.equal(sVerified.overallStatus, 'VERIFIED');
     assert.equal(sVerified.files[0].verified, true);
-    assert.equal(sVerified.files[0].verifiedBy, 'bsl-analyzer');
+    assert.equal(sVerified.files[0].verifiedBy, 'onec_check_bsl');
     assert.ok(sVerified.files[0].verifiedAt);
 
     // fallbackLatest resolves empty 'default' to 'sess-active'

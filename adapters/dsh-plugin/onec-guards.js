@@ -519,29 +519,209 @@ export function evaluateSearchGuard(toolName, args, workspaceRoot, scaleOverride
 }
 
 // ============================================================================
-// P-05: Support Guard (Ext/ParentConfigurations.bin) — clean-room parser
+// P-05: Support Guard (Ext/ParentConfigurations.bin) — clean-room v6 structural parser
 // ============================================================================
 
 const supportMapCache = new Map();
+const SUPPORT_MAP_CACHE_MAX = 4;
+const SUPPORT_BIN_MAX_INFLATE = 32 * 1024 * 1024;
+const UUID_EXACT_RX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function safeStr(v) {
+  return typeof v === 'string' ? v : '';
+}
 
 /**
- * Parse 1C Ext/ParentConfigurations.bin bracketed text format.
- * Maps object UUID -> supportMode:
- *   0 = locked on vendor support (editing forbidden without unlocking)
- *   1 = editable with vendor support
- *   2 = removed from support (freely editable)
+ * Strip Windows NTFS Alternate Data Stream suffix (e.g. `Ext/Rights.xml::$DATA` -> `Ext/Rights.xml`)
+ * strictly within the final path segment, preserving drive letters and `\\?\C:\...`.
  */
-export function parseParentConfigurationsBinText(text) {
-  const supportByUuid = new Map();
-  const str = String(text || '');
-  if (!str) return supportByUuid;
+export function stripNtfsAdsSuffix(rawPath) {
+  const s = safeStr(rawPath).trim();
+  if (!s) return '';
+  const lastSep = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+  const searchFrom = lastSep >= 0
+    ? lastSep + 1
+    : (s.length >= 2 && s[1] === ':' ? 2 : 0);
+  const colonIdx = s.indexOf(':', searchFrom);
+  if (colonIdx === -1) return s;
+  return s.slice(0, colonIdx);
+}
 
+export function getSupportMapCacheSize() {
+  return supportMapCache.size;
+}
+
+function setSupportMapCacheEntry(key, value) {
+  if (supportMapCache.has(key)) {
+    supportMapCache.delete(key);
+  }
+  while (supportMapCache.size >= SUPPORT_MAP_CACHE_MAX) {
+    const oldestKey = supportMapCache.keys().next().value;
+    supportMapCache.delete(oldestKey);
+  }
+  supportMapCache.set(key, value);
+}
+
+/**
+ * Structural tokenizer for 1C ParentConfigurations.bin v6 bracketed format:
+ *   {6,<G>,<K>,<parentUuid>,<flag>,<cfgUuid>,"<ver>","<vendor>","<name>",<objCount>,<f1>,<f2>,<objUuid>,<parentObjUuid>,...}
+ * Handles escaped quotes `""` inside strings and inter-section integers (`0,0`) in multi-section (K >= 2) files.
+ */
+function parseParentConfigurationsV6Structural(cleanStr) {
+  const len = cleanStr.length;
+  let pos = 0;
+  const skipWs = () => {
+    while (pos < len && cleanStr.charCodeAt(pos) <= 32) pos += 1;
+  };
+  const readToken = () => {
+    skipWs();
+    if (pos >= len) return null;
+    const ch = cleanStr[pos];
+    if (ch === '{' || ch === '}' || ch === ',') {
+      pos += 1;
+      return { kind: 'punct', value: ch };
+    }
+    if (ch === '"') {
+      pos += 1;
+      let val = '';
+      while (pos < len) {
+        if (cleanStr[pos] === '"') {
+          if (pos + 1 < len && cleanStr[pos + 1] === '"') {
+            val += '"';
+            pos += 2;
+            continue;
+          }
+          pos += 1;
+          return { kind: 'string', value: val };
+        }
+        val += cleanStr[pos];
+        pos += 1;
+      }
+      return null; // unterminated string
+    }
+    const start = pos;
+    while (pos < len) {
+      const c = cleanStr[pos];
+      if (c === ',' || c === '}' || c === '{' || cleanStr.charCodeAt(pos) <= 32) break;
+      pos += 1;
+    }
+    return { kind: 'atom', value: cleanStr.slice(start, pos) };
+  };
+
+  const expectComma = () => {
+    const t = readToken();
+    return Boolean(t && t.kind === 'punct' && t.value === ',');
+  };
+
+  const openBrace = readToken();
+  if (!openBrace || openBrace.kind !== 'punct' || openBrace.value !== '{') return null;
+  const versionTok = readToken();
+  if (!versionTok || versionTok.kind !== 'atom' || versionTok.value !== '6') return null;
+  if (!expectComma()) return null;
+  const gTok = readToken();
+  if (!gTok || gTok.kind !== 'atom' || !/^\d+$/.test(gTok.value)) return null;
+  if (!expectComma()) return null;
+  const kTok = readToken();
+  if (!kTok || kTok.kind !== 'atom' || !/^\d+$/.test(kTok.value)) return null;
+
+  const globalFlag = Number(gTok.value);
+  const sectionCount = Number(kTok.value);
+  const supportByUuid = new Map();
+  let parsedEntries = 0;
+
+  for (let s = 0; s < sectionCount; s += 1) {
+    if (!expectComma()) return null;
+    let parentUuid = readToken();
+    // Multi-section (K >= 2) ParentConfigurations.bin files include inter-section integer fields (e.g. `0,0`)
+    if (s > 0 && parentUuid && parentUuid.kind === 'atom' && /^\d+$/.test(parentUuid.value)) {
+      let skipped = 0;
+      while (skipped < 4 && parentUuid && parentUuid.kind === 'atom' && /^\d+$/.test(parentUuid.value)) {
+        if (!expectComma()) return null;
+        parentUuid = readToken();
+        skipped += 1;
+      }
+    }
+    if (!parentUuid || parentUuid.kind !== 'atom' || !UUID_EXACT_RX.test(parentUuid.value)) return null;
+    if (!expectComma()) return null;
+    const sectionFlag = readToken();
+    if (!sectionFlag || sectionFlag.kind !== 'atom' || !/^\d+$/.test(sectionFlag.value)) return null;
+    if (!expectComma()) return null;
+    const cfgUuid = readToken();
+    if (!cfgUuid || cfgUuid.kind !== 'atom' || !UUID_EXACT_RX.test(cfgUuid.value)) return null;
+    if (!expectComma()) return null;
+    const verStr = readToken();
+    if (!verStr || verStr.kind !== 'string') return null;
+    if (!expectComma()) return null;
+    const vendorStr = readToken();
+    if (!vendorStr || vendorStr.kind !== 'string') return null;
+    if (!expectComma()) return null;
+    const nameStr = readToken();
+    if (!nameStr || nameStr.kind !== 'string') return null;
+    if (!expectComma()) return null;
+    const objCountTok = readToken();
+    if (!objCountTok || objCountTok.kind !== 'atom' || !/^\d+$/.test(objCountTok.value)) return null;
+
+    const objCount = Number(objCountTok.value);
+    for (let i = 0; i < objCount; i += 1) {
+      if (!expectComma()) return null;
+      const f1 = readToken();
+      if (!f1 || f1.kind !== 'atom' || !/^[012]$/.test(f1.value)) return null;
+      if (!expectComma()) return null;
+      const f2 = readToken();
+      if (!f2 || f2.kind !== 'atom' || !/^\d+$/.test(f2.value)) return null;
+      if (!expectComma()) return null;
+      const objUuid = readToken();
+      if (!objUuid || objUuid.kind !== 'atom' || !UUID_EXACT_RX.test(objUuid.value)) return null;
+      if (!expectComma()) return null;
+      const parentObjUuid = readToken();
+      if (!parentObjUuid || parentObjUuid.kind !== 'atom' || !UUID_EXACT_RX.test(parentObjUuid.value)) return null;
+
+      const mode = Number(f1.value);
+      const uuid = objUuid.value.toLowerCase();
+      // Strictest mode wins if multiple parent configs exist (0 = locked < 1 < 2)
+      if (!supportByUuid.has(uuid) || mode < supportByUuid.get(uuid)) {
+        supportByUuid.set(uuid, mode);
+      }
+      parsedEntries += 1;
+    }
+  }
+
+  return {
+    globalLocked: globalFlag === 1,
+    globalFlag,
+    sectionCount,
+    supportByUuid,
+    format: 'v6',
+    parsedEntries,
+  };
+}
+
+function parseParentConfigurationsTextStructured(text) {
+  const str = safeStr(text).replace(/^\uFEFF/, '');
+  if (!str.trim()) {
+    return {
+      globalLocked: false,
+      globalFlag: 0,
+      sectionCount: 0,
+      supportByUuid: new Map(),
+      format: 'unknown',
+      parsedEntries: 0,
+    };
+  }
+
+  // 1. Real 1C v6 structural format: {6,<G>,<K>,...}
+  if (/^\s*\{\s*6\s*,\s*\d+\s*,\s*\d+\s*[,}]/.test(str)) {
+    const v6 = parseParentConfigurationsV6Structural(str);
+    if (v6) return v6;
+  }
+
+  // 2. Legacy fallback: {0,UUID,...} / {UUID,0,...}
+  const supportByUuid = new Map();
   const uuidModeRx = /\{\s*([012])\s*,\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
   let m;
   while ((m = uuidModeRx.exec(str)) !== null) {
     const mode = Number(m[1]);
     const uuid = m[2].toLowerCase();
-    // Strictest mode wins if multiple parent configs exist (0 = locked < 1 < 2)
     if (!supportByUuid.has(uuid) || mode < supportByUuid.get(uuid)) {
       supportByUuid.set(uuid, mode);
     }
@@ -556,22 +736,42 @@ export function parseParentConfigurationsBinText(text) {
     }
   }
 
-  return supportByUuid;
+  if (supportByUuid.size > 0) {
+    return {
+      globalLocked: false,
+      globalFlag: 0,
+      sectionCount: 0,
+      supportByUuid,
+      format: 'legacy',
+      parsedEntries: supportByUuid.size,
+    };
+  }
+
+  return {
+    globalLocked: false,
+    globalFlag: 0,
+    sectionCount: 0,
+    supportByUuid,
+    format: 'unknown',
+    parsedEntries: 0,
+  };
 }
 
-/** Backwards-compatible wrapper accepting Buffer or text, decompressing raw-DEFLATE / zlib up to 8 MB. */
+/**
+ * Parse 1C Ext/ParentConfigurations.bin (Buffer or UTF-8 string; raw-DEFLATE/zlib up to 32 MB).
+ * Supports real v6 structural format `{6,<G>,<K>,...}` and legacy `{0,UUID}` format.
+ */
 export function parseParentConfigurationsBin(bufOrText) {
-  let supportMap = new Map();
+  let parsed;
   if (Buffer.isBuffer(bufOrText)) {
-    supportMap = parseParentConfigurationsBinText(bufOrText.toString('utf8'));
-    if (supportMap.size === 0 && bufOrText.length > 4) {
-      const MAX_INFLATE = 8 * 1024 * 1024;
+    parsed = parseParentConfigurationsTextStructured(bufOrText.toString('utf8'));
+    if (parsed.format === 'unknown' && bufOrText.length > 4) {
       for (const fn of [inflateRawSync, inflateSync]) {
         try {
-          const inflated = fn(bufOrText, { maxOutputLength: MAX_INFLATE });
-          const parsed = parseParentConfigurationsBinText(inflated.toString('utf8'));
-          if (parsed.size > 0) {
-            supportMap = parsed;
+          const inflated = fn(bufOrText, { maxOutputLength: SUPPORT_BIN_MAX_INFLATE });
+          const candidate = parseParentConfigurationsTextStructured(inflated.toString('utf8'));
+          if (candidate.format !== 'unknown') {
+            parsed = candidate;
             break;
           }
         } catch {
@@ -580,28 +780,91 @@ export function parseParentConfigurationsBin(bufOrText) {
       }
     }
   } else {
-    supportMap = parseParentConfigurationsBinText(String(bufOrText || ''));
+    parsed = parseParentConfigurationsTextStructured(String(bufOrText || ''));
   }
 
   const lockedUuids = new Set();
-  for (const [uuid, mode] of supportMap.entries()) {
+  for (const [uuid, mode] of parsed.supportByUuid.entries()) {
     if (mode === 0) lockedUuids.add(uuid);
   }
   return {
-    hasLockMarkers: lockedUuids.size > 0,
+    ...parsed,
+    hasLockMarkers: lockedUuids.size > 0 || parsed.globalLocked,
     lockedUuids,
-    supportMap,
+    supportMap: parsed.supportByUuid,
   };
 }
 
+/**
+ * Backward-compatible Map-only wrapper over `parseParentConfigurationsBin`.
+ */
+export function parseParentConfigurationsBinText(text) {
+  return parseParentConfigurationsBin(text).supportByUuid;
+}
+
+function isExternalObjectManifestXml(xmlPath) {
+  if (!xmlPath || !existsSync(xmlPath)) return false;
+  try {
+    const st = statSync(xmlPath);
+    if (!st.isFile()) return false;
+    const head = readFileSync(xmlPath, 'utf8').slice(0, 4096);
+    return /<(?:ExternalDataProcessor|ExternalReport)(?:\s|>)/i.test(head);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Checks whether `filePath` belongs to an autonomous external data processor/report
+ * (`<ExternalDataProcessor>` / `<ExternalReport>`): either the manifest XML itself,
+ * or a file inside its matching `<ObjectName>/` directory.
+ */
+export function isAutonomousExternalObjectPath(filePath) {
+  const cleaned = stripNtfsAdsSuffix(filePath);
+  if (!cleaned) return false;
+  const absPath = resolve(cleaned);
+  if (!absPath) return false;
+  if (extname(absPath).toLowerCase() === '.xml' && isExternalObjectManifestXml(absPath)) {
+    return true;
+  }
+  let cursor = dirname(absPath);
+  for (let i = 0; i < 10; i += 1) {
+    const dirName = basename(cursor);
+    const parent = dirname(cursor);
+    if (!parent || parent === cursor) break;
+    if (dirName) {
+      const siblingManifest = join(parent, `${dirName}.xml`);
+      if (isExternalObjectManifestXml(siblingManifest)) {
+        return true;
+      }
+    }
+    if (existsSync(join(cursor, 'Configuration.xml'))) {
+      return false;
+    }
+    cursor = parent;
+  }
+  return false;
+}
+
 export function findConfigRootForFile(filePath) {
-  let cursor = dirname(resolve(String(filePath || '')));
+  const cleaned = stripNtfsAdsSuffix(filePath);
+  if (!cleaned) return '';
+  const absPath = resolve(cleaned);
+  if (extname(absPath).toLowerCase() === '.xml' && isExternalObjectManifestXml(absPath)) {
+    return '';
+  }
+  let cursor = dirname(absPath);
   for (let i = 0; i < 10; i += 1) {
     if (existsSync(join(cursor, 'Configuration.xml')) || existsSync(join(cursor, 'src', 'Configuration', 'Configuration.mdo'))) {
       return cursor;
     }
+    const dirName = basename(cursor);
     const parent = dirname(cursor);
-    if (parent === cursor) break;
+    if (!parent || parent === cursor) break;
+    // Stop climbing at autonomous ExternalDataProcessor / ExternalReport boundary
+    if (dirName && isExternalObjectManifestXml(join(parent, `${dirName}.xml`))) {
+      return '';
+    }
     cursor = parent;
   }
   return '';
@@ -620,7 +883,7 @@ export function isCfeExtensionRoot(configRoot) {
 }
 
 export function extractObjectMetadataXmlForFile(configRoot, targetFilePath) {
-  const rel = relative(configRoot, resolve(targetFilePath)).replace(/\\/g, '/');
+  const rel = relative(configRoot, resolve(stripNtfsAdsSuffix(targetFilePath))).replace(/\\/g, '/');
   const parts = rel.split('/').filter(Boolean);
   if (parts.length < 2) return null;
   const collection = parts[0];
@@ -646,7 +909,9 @@ export function extractObjectMetadataXmlForFile(configRoot, targetFilePath) {
 }
 
 export function checkVendorSupportGuard(targetFilePath) {
-  const absPath = resolve(String(targetFilePath || ''));
+  const cleaned = stripNtfsAdsSuffix(targetFilePath);
+  if (!cleaned) return { protected: false, warn: false, isVendorObject: false, reason: 'no_config_root' };
+  const absPath = resolve(cleaned);
   const configRoot = findConfigRootForFile(absPath);
   if (!configRoot) return { protected: false, warn: false, isVendorObject: false, reason: 'no_config_root' };
   if (isCfeExtensionRoot(configRoot)) {
@@ -658,31 +923,65 @@ export function checkVendorSupportGuard(targetFilePath) {
     return { protected: false, warn: false, isVendorObject: false, reason: 'no_parent_configurations_bin' };
   }
 
-  let supportMap;
+  let entry;
   try {
     const st = statSync(binPath);
     const cached = supportMapCache.get(binPath);
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-      supportMap = cached.map;
+      setSupportMapCacheEntry(binPath, cached);
+      entry = cached;
     } else {
       const rawBuf = readFileSync(binPath);
-      supportMap = parseParentConfigurationsBin(rawBuf).supportMap;
-      supportMapCache.set(binPath, { mtimeMs: st.mtimeMs, size: st.size, map: supportMap });
+      const parsed = parseParentConfigurationsBin(rawBuf);
+      const parseWarning = st.size > 0 && parsed.format === 'unknown';
+      entry = {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        map: parsed.supportByUuid,
+        globalLocked: parsed.globalLocked,
+        format: parsed.format,
+        parseWarning,
+      };
+      setSupportMapCacheEntry(binPath, entry);
     }
   } catch {
     return { protected: false, warn: false, isVendorObject: false, reason: 'unreadable_parent_configurations' };
   }
 
-  if (!supportMap || supportMap.size === 0) {
+  if (entry.parseWarning) {
+    return {
+      protected: false,
+      warn: false,
+      isVendorObject: false,
+      parseWarning: true,
+      globalLocked: false,
+      reason: 'unparseable_parent_configurations',
+      warning: `[Support Guard 1С] Не удалось разобрать «${binPath}» (неизвестный формат или превышен лимит 32 МБ). Проверьте режим поддержки объектов вручную.`,
+    };
+  }
+
+  const supportMap = entry.map;
+  const globalWarning = entry.globalLocked
+    ? '[Support Guard 1С] В ParentConfigurations.bin установлен глобальный флаг G=1 (возможно, вся конфигурация находится на замке поддержки поставщика). Проверьте режим поддержки в Конфигураторе перед правкой.'
+    : '';
+
+  if ((!supportMap || supportMap.size === 0) && !entry.globalLocked) {
     return { protected: false, warn: false, isVendorObject: false, reason: 'empty_support_map' };
   }
 
   const meta = extractObjectMetadataXmlForFile(configRoot, absPath);
   if (!meta?.uuid) {
-    return { protected: false, warn: false, isVendorObject: false, reason: 'object_uuid_not_found' };
+    return {
+      protected: false,
+      warn: false,
+      isVendorObject: false,
+      globalLocked: Boolean(entry.globalLocked),
+      ...(globalWarning ? { warning: globalWarning } : {}),
+      reason: 'object_uuid_not_found',
+    };
   }
 
-  const mode = supportMap.get(meta.uuid);
+  const mode = supportMap ? supportMap.get(meta.uuid) : undefined;
   if (mode === 0) {
     const msg = [
       `[Support Guard 1С] Объект «${meta.collection}.${meta.objectName}» (UUID ${meta.uuid}) находится на замке поддержки поставщика (ParentConfigurations.bin, режим 0 — не редактируется).`,
@@ -694,6 +993,7 @@ export function checkVendorSupportGuard(targetFilePath) {
       warn: true,
       isVendorObject: true,
       mode: 0,
+      globalLocked: Boolean(entry.globalLocked),
       object: `${meta.collection}.${meta.objectName}`,
       objectName: `${meta.collection}.${meta.objectName}`,
       uuid: meta.uuid,
@@ -706,6 +1006,8 @@ export function checkVendorSupportGuard(targetFilePath) {
     warn: false,
     isVendorObject: false,
     mode: mode ?? null,
+    globalLocked: Boolean(entry.globalLocked),
+    ...(globalWarning ? { warning: globalWarning } : {}),
     object: `${meta.collection}.${meta.objectName}`,
     objectName: `${meta.collection}.${meta.objectName}`,
     uuid: meta.uuid,
@@ -1740,6 +2042,49 @@ export function parseBslAnalyzerJsonl(stdout) {
   return diagnostics;
 }
 
+export function isValidCompleteJsonl(stdout, { requireTerminalOrDiagnostics = false } = {}) {
+  const s = safeStr(stdout);
+  let parsedAny = false;
+  let hasTerminalOrDiag = false;
+  for (const line of s.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      const ev = JSON.parse(trimmed);
+      parsedAny = true;
+      if (
+        ev?.type === 'done'
+        || (Array.isArray(ev?.diagnostics) && ev.diagnostics.length > 0)
+        || Boolean(ev?.code || ev?.diagnostic)
+      ) {
+        hasTerminalOrDiag = true;
+      }
+    } catch {
+      return false; // truncated or corrupt JSONL line
+    }
+  }
+  if (!parsedAny) return false;
+  return requireTerminalOrDiagnostics ? hasTerminalOrDiag : true;
+}
+
+function isAbortedBslProcessError(err) {
+  return Boolean(
+    err?.killed
+    || err?.signal
+    || err?.code === 'ETIMEDOUT'
+    || err?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+  );
+}
+
+function hashFileSha256Safe(filePath) {
+  try {
+    return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
 export async function validateBslWithRustAnalyzer(bslFilePath, bslAnalyzerExe, { timeoutMs = 4000, execRunner = null } = {}) {
   const runner = typeof execRunner === 'function' ? execRunner : execFileAsync;
   if (!bslFilePath || !existsSync(bslFilePath)) return null;
@@ -1758,8 +2103,11 @@ export async function validateBslWithRustAnalyzer(bslFilePath, bslAnalyzerExe, {
       '-q',
     ], { timeout: timeoutMs, windowsHide: true });
     stdout = res?.stdout || '';
+    if (stdout.includes('{') && !isValidCompleteJsonl(stdout)) {
+      return null;
+    }
   } catch (err) {
-    if (typeof err?.stdout === 'string' && err.stdout.includes('{')) {
+    if (!isAbortedBslProcessError(err) && typeof err?.stdout === 'string' && isValidCompleteJsonl(err.stdout)) {
       stdout = err.stdout;
     } else {
       return null;
@@ -1955,9 +2303,13 @@ export async function checkBslOrQuerySnippet(code, options = {}) {
       }
       try {
         const res = await execRunner(bslAnalyzerExe, cliArgs, { timeout: timeoutMs, windowsHide: true });
-        return { stdout: res?.stdout || '', okRun: true };
+        const out = res?.stdout || '';
+        if (out.includes('{') && !isValidCompleteJsonl(out)) {
+          return { stdout: '', okRun: false, error: 'truncated or malformed JSONL output from bsl-analyzer' };
+        }
+        return { stdout: out, okRun: true };
       } catch (err) {
-        if (typeof err?.stdout === 'string' && err.stdout.includes('{')) {
+        if (!isAbortedBslProcessError(err) && typeof err?.stdout === 'string' && isValidCompleteJsonl(err.stdout)) {
           return { stdout: err.stdout, okRun: true };
         }
         return { stdout: '', okRun: false, error: err?.message || String(err) };
@@ -2215,14 +2567,17 @@ export async function checkBslPathWithRustAnalyzer(targetPathInput, options = {}
   if (bslFiles.length === 0) {
     return {
       ok: true,
+      verified: false,
       mode: 'path',
       engine: 'rust_bsl_analyzer',
-      checkLevel: 'full',
+      checkLevel: 'none',
       bslCheckDegraded: false,
-      fallbackReason: null,
+      fallbackReason: 'no_bsl_files',
       targetPath: absTarget,
       scanDir,
       filesChecked: 0,
+      checkedFiles: [],
+      checkedFileHashes: {},
       metadataChecked: false,
       skippedMetadataChecks: 0,
       errorsCount: 0,
@@ -2231,6 +2586,14 @@ export async function checkBslPathWithRustAnalyzer(targetPathInput, options = {}
       warnings: [],
       note: `В каталоге «${scanDir}» не найдено файлов .bsl/.os.`,
     };
+  }
+
+  // Capture pre-check file hashes so EvidenceLedger detects TOCTOU edits made during or after the check.
+  const checkedFiles = bslFiles.map((fp) => resolve(fp));
+  const checkedFileHashes = {};
+  for (const fp of checkedFiles) {
+    const h = hashFileSha256Safe(fp);
+    if (h) checkedFileHashes[fp] = h;
   }
 
   const includeHints = Boolean(options.includeHints);
@@ -2299,6 +2662,7 @@ export async function checkBslPathWithRustAnalyzer(targetPathInput, options = {}
     }
     return {
       ok: errors.length === 0,
+      verified: false,
       mode: 'path',
       engine: 'fast_cleanroom_fallback',
       checkLevel,
@@ -2307,6 +2671,8 @@ export async function checkBslPathWithRustAnalyzer(targetPathInput, options = {}
       targetPath: absTarget,
       scanDir,
       filesChecked: bslFiles.length,
+      checkedFiles,
+      checkedFileHashes,
       metadataChecked: false,
       skippedMetadataChecks: 0,
       errorsCount: errors.length,
@@ -2335,9 +2701,13 @@ export async function checkBslPathWithRustAnalyzer(targetPathInput, options = {}
   const runAnalyze = async (cliArgs, customTimeoutMs = timeoutMs) => {
     try {
       const res = await execRunner(bslAnalyzerExe || 'bsl-analyzer', cliArgs, { timeout: customTimeoutMs, windowsHide: true });
-      return { stdout: res?.stdout || '', okRun: true };
+      const out = res?.stdout || '';
+      if (out.includes('{') && !isValidCompleteJsonl(out)) {
+        return { stdout: '', okRun: false, error: 'truncated or malformed JSONL output from bsl-analyzer' };
+      }
+      return { stdout: out, okRun: true };
     } catch (err) {
-      if (typeof err?.stdout === 'string' && err.stdout.includes('{')) {
+      if (!isAbortedBslProcessError(err) && typeof err?.stdout === 'string' && isValidCompleteJsonl(err.stdout)) {
         return { stdout: err.stdout, okRun: true };
       }
       return { stdout: '', okRun: false, error: err?.message || String(err) };
@@ -2452,6 +2822,7 @@ export async function checkBslPathWithRustAnalyzer(targetPathInput, options = {}
 
   return {
     ok: errors.length === 0,
+    verified: errors.length === 0,
     mode: 'path',
     engine: 'rust_bsl_analyzer',
     checkLevel: 'full',
@@ -2461,6 +2832,8 @@ export async function checkBslPathWithRustAnalyzer(targetPathInput, options = {}
     targetPath: absTarget,
     scanDir,
     filesChecked: bslFiles.length,
+    checkedFiles,
+    checkedFileHashes,
     metadataChecked,
     skippedMetadataChecks,
     errorsCount: errors.length,

@@ -1,9 +1,9 @@
 // Clean-room MIT two-base 1C CR Sandbox Sync: CR (Base A) <-> local Git XML <-> Dev Sandbox (Base B).
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   clearActiveJobPointer,
@@ -14,7 +14,15 @@ import {
   writeJobRecordAtomic,
 } from './cr-job-tracker.js';
 import {
+  checkDiskHeadroom,
+  classify1cOperationError,
+  validateConfigDumpInfo,
+} from './sandbox-hardening.js';
+import {
+  CR_UPDATE_TIMEOUT_SEC,
+  detectCrFailureInOutput,
   executeCrRepoOperation,
+  explainCrAccessError,
   looksLikeProdCrTarget,
   normalizeRelativeXmlFiles,
   redactSecretsInText,
@@ -753,6 +761,82 @@ function readSyncMeta(workspaceDir) {
   }
 }
 
+/**
+ * Verifies that XML export actually wrote `Configuration.xml` for every synced binding (CF/CFE).
+ * Exit code 0 from 1cv8/ibcmd does NOT guarantee files were dumped.
+ */
+export function verifyDumpedXmlTargets(bindingResults = [], absWorkspace = '') {
+  const list = Array.isArray(bindingResults) ? bindingResults : [];
+  if (list.length === 0) {
+    return {
+      ok: false,
+      missing: [absWorkspace].filter(Boolean),
+      error: `Выгрузка XML из Базы А не выполнена ни для одной привязки — каталог «${absWorkspace}» не обновлён. Повторите sync_workspace.`,
+    };
+  }
+  const missing = [];
+  for (const r of list) {
+    const dir = String(r?.targetDir || absWorkspace || '').trim();
+    if (!dir || !existsSync(join(dir, 'Configuration.xml'))) {
+      missing.push({
+        dir,
+        label: r?.extensionName ? `расширение ${r.extensionName}` : 'основная конфигурация',
+        staleDumpInfo: Boolean(dir) && existsSync(join(dir, 'ConfigDumpInfo.xml')),
+      });
+    }
+  }
+  if (missing.length === 0) return { ok: true, missing: [] };
+  const where = missing.map((m) => `«${m.dir}» (${m.label})`).join(', ');
+  const networkHint = missing.some((m) => isNetworkLikeDumpDir(m.dir))
+    ? ' Каталог выгрузки на сетевом или подключённом диске: буква диска (Z: и т.п.), подключённая в сеансе пользователя, может быть не видна процессу 1cv8.exe, а у процесса может не быть прав на запись в SMB-шару. Укажите UNC-путь (\\\\сервер\\шара\\папка) или локальный каталог и проверьте доступность каталога для процесса 1cv8.exe.'
+    : '';
+  const staleHint = missing.some((m) => m.staleDumpInfo)
+    ? ' В папке остался ConfigDumpInfo.xml от прерванной выгрузки, поэтому 1С выгружала инкрементально (-update) поверх неполной папки: удалите ConfigDumpInfo.xml в указанной папке — следующая выгрузка станет полной.'
+    : '';
+  return {
+    ok: false,
+    missing: missing.map((m) => m.dir),
+    error: `Выгрузка из Хранилища завершилась без ошибки 1С, но XML не появился: нет Configuration.xml в ${where}. Синхронизация не зафиксирована (коммит «sync: CR vN» не создан). `
+      + 'Частые причины: процесс 1cv8.exe выгрузки ещё не закончил работу или был прерван; Конфигуратор Базы А открыт другим процессом; у пользователя 1С Базы А нет роли «Администратор» (нужна для выгрузки конфигурации в файлы). '
+      + 'Проверьте job_status/список процессов 1cv8.exe, закройте лишние Конфигураторы Базы А и повторите onec_cr_sandbox_sync({ operation: "sync_workspace" }).'
+      + staleHint
+      + networkHint,
+  };
+}
+
+/** True when directory looks like a UNC share or mapped drive letter (other than C:). */
+export function isNetworkLikeDumpDir(dir = '') {
+  const d = String(dir || '').trim();
+  if (!d) return false;
+  if (/^(\\\\|\/\/)/.test(d)) return true;
+  const m = /^([a-zA-Z]):/.exec(d);
+  return Boolean(m) && m[1].toUpperCase() !== 'C';
+}
+
+const SYNC_PENDING_FILE = 'onec-cr-sync-pending.json';
+/** In-process finalization locks per workspace directory (prevents duplicate git commits / index.lock races). */
+const SYNC_FINALIZE_LOCKS = new Map();
+
+function readSyncPending(workspaceDir) {
+  const p = join(workspaceDir, '.git', SYNC_PENDING_FILE);
+  if (!existsSync(p)) return null;
+  try {
+    return JSON.parse(readFileSync(p, 'utf8')) || {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSyncPending(workspaceDir, meta = {}) {
+  const gitDir = join(workspaceDir, '.git');
+  if (!existsSync(gitDir)) return;
+  try { writeFileSync(join(gitDir, SYNC_PENDING_FILE), `${JSON.stringify(meta, null, 2)}\n`, 'utf8'); } catch { /* ignore */ }
+}
+
+function clearSyncPending(workspaceDir) {
+  try { rmSync(join(workspaceDir, '.git', SYNC_PENDING_FILE), { force: true }); } catch { /* ignore */ }
+}
+
 function writeSyncMeta(workspaceDir, meta) {
   const gitDir = join(workspaceDir, '.git');
   if (!existsSync(gitDir)) return;
@@ -823,6 +907,54 @@ export function parseCrLockedObjects(reportStdout = '') {
   return locks;
 }
 
+/**
+ * Full redacted description of an external process (ibcmd/1cv8) failure:
+ * exit code, signal, timeout flag, error message, and stderr/stdout tails.
+ */
+export function describeProcessFailure(err, { tail = 1200 } = {}) {
+  const parts = [];
+  const code = err?.code;
+  if (code !== undefined && code !== null && code !== '') parts.push(`код выхода ${code}`);
+  if (err?.signal) parts.push(`сигнал ${err.signal}`);
+  if (err?.killed || err?.timedOut || code === 'ETIMEDOUT') parts.push('процесс остановлен по таймауту');
+  const rawMessage = String(err?.message || '').trim();
+  const message = /^Command failed/i.test(rawMessage) ? '' : rawMessage;
+  const stderr = redactSecretsInText(String(err?.stderr || '').trim(), tail).trim();
+  const stdout = redactSecretsInText(String(err?.stdout || '').trim(), tail).trim();
+  const lines = [];
+  if (parts.length) lines.push(parts.join(', '));
+  if (message) lines.push(redactSecretsInText(message, tail).trim());
+  if (stderr) lines.push(`stderr: ${stderr}`);
+  if (stdout) lines.push(`stdout: ${stdout}`);
+  const text = lines.join('\n') || redactSecretsInText(String(err?.message || err || 'неизвестная ошибка'), tail).trim();
+  return { text, haystack: [message, stderr, stdout, String(err?.message || '')].join('\n') };
+}
+
+/** ibcmd refused incremental export (--sync) and requires a full export. */
+export const IBCMD_FULL_EXPORT_REQUIRED_RX = /(?:Требуется\s+экспортировать\s+конфигурацию\s+полностью|full\s+export\s+(?:is\s+)?required)/i;
+/** True authentication rejection (not any arbitrary mention of "user" in log output). */
+export const ONEC_AUTH_FAILURE_RX = /(?:ошибк[а-яё]*\s+аутентификац|аутентификаци[а-яё]*\s+не\s+выполнен|неправильн[а-яё]*\s+(?:имя\s+пользователя|пароль|логин)|неверн[а-яё]*\s+(?:имя\s+пользователя|пароль|логин)|пользовател[а-яё]*\s+(?:не\s+найден|не\s+идентифицирован)|требуется\s+аутентификаци|authentication\s+failed|invalid\s+(?:user|password|credentials)|login\s+failed)/i;
+
+/**
+ * Safely replaces export directory contents from a fresh full dump on the same volume,
+ * preserving `.git`, `.onec*` markers, and nested subdirectories of other bindings.
+ */
+export function replaceDumpDirContents(targetDir, freshDir, { keepNames = [] } = {}) {
+  const keep = new Set(['.git', ...keepNames.map((n) => String(n).toLowerCase())]);
+  if (!existsSync(join(freshDir, 'Configuration.xml'))) {
+    throw new Error(`Полная выгрузка не создала Configuration.xml в ${freshDir}; папка ${targetDir} не изменена.`);
+  }
+  for (const name of readdirSync(targetDir)) {
+    const low = name.toLowerCase();
+    if (keep.has(low) || low.startsWith('.onec')) continue;
+    rmSync(join(targetDir, name), { recursive: true, force: true });
+  }
+  for (const name of readdirSync(freshDir)) {
+    renameSync(join(freshDir, name), join(targetDir, name));
+  }
+  rmSync(freshDir, { recursive: true, force: true });
+}
+
 export function routeWorkspaceFilesByBinding(files = [], crConn = {}, absWorkspace = '') {
   const normFiles = normalizeRelativeXmlFiles(files);
   const rawBindings = Array.isArray(crConn?.bindings) && crConn.bindings.length > 0
@@ -887,12 +1019,40 @@ export function routeWorkspaceFilesByBinding(files = [], crConn = {}, absWorkspa
   return { groups, unroutedFiles };
 }
 
-async function runGit(cwd, gitArgs, { gitRunner = null, allowNonZero = false, signal = null, onSpawnPid = null } = {}) {
+/**
+ * Allows git to operate in the profile XML directory even if owned by another user
+ * (network UNC paths, shared drives) via per-invocation `-c safe.directory=...` without mutating global git config.
+ */
+export function gitSafeDirectoryArgs(cwd) {
+  const raw = String(cwd || '').trim();
+  if (!raw) return [];
+  const abs = resolve(raw).replace(/\\/g, '/').replace(/\/+$/, '');
+  const values = new Set([abs]);
+  if (abs.startsWith('//')) values.add(`%(prefix)/${abs}`);
+  return [...values].flatMap((v) => ['-c', `safe.directory=${v}`]);
+}
+
+/** Extracts git subcommand label for error diagnostics, skipping `-c`/`-C` flags. */
+export function gitSubcommandLabel(gitArgs = []) {
+  for (let i = 0; i < gitArgs.length; i += 1) {
+    const a = String(gitArgs[i] ?? '');
+    if (a === '-c' || a === '-C') { i += 1; continue; }
+    if (a.startsWith('-')) continue;
+    const tail = a === 'commit' ? [] : gitArgs.slice(i + 1, i + 3).map(String);
+    return [a, ...tail].join(' ');
+  }
+  return String(gitArgs[0] ?? 'git');
+}
+
+const GIT_DEFAULT_TIMEOUT_MS = 600_000;
+
+async function runGit(cwd, gitArgs, { gitRunner = null, allowNonZero = false, signal = null, onSpawnPid = null, timeoutMs = GIT_DEFAULT_TIMEOUT_MS } = {}) {
   const runner = gitRunner || execFileAsync;
+  const startedAt = Date.now();
   try {
-    const res = await runner('git', gitArgs, {
+    const res = await runner('git', [...gitSafeDirectoryArgs(cwd), ...gitArgs], {
       cwd,
-      timeout: 600_000,
+      timeout: timeoutMs,
       windowsHide: true,
       maxBuffer: 32 * 1024 * 1024,
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
@@ -909,8 +1069,42 @@ async function runGit(cwd, gitArgs, { gitRunner = null, allowNonZero = false, si
         code: Number(err?.code) || 1,
       };
     }
-    throw new Error(`git ${gitArgs[0]} failed: ${String(err?.stderr || err?.stdout || err?.message || err).trim()}`);
+    const sub = gitSubcommandLabel(gitArgs);
+    const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+    const timedOut = Boolean(err?.killed || err?.signal === 'SIGTERM' || err?.code === 'ETIMEDOUT' || err?.timedOut);
+    if (timedOut) {
+      throw new Error(
+        `git ${sub}: превышен таймаут ${Math.round(timeoutMs / 1000)} с (прошло ${elapsedSec} с) в папке ${cwd}. `
+        + 'Выгрузка XML уже на диске; повторите операцию с большим timeoutSec (до 3600). '
+        + 'Если XML-папка лежит на сетевом диске, перенесите её на локальный диск: git там работает в разы быстрее.',
+      );
+    }
+    throw new Error(`git ${sub} failed (папка ${cwd}, ${elapsedSec} с): ${String(err?.stderr || err?.stdout || err?.message || err).trim()}`);
   }
+}
+
+/**
+ * Switches XML workspace to base branch safely — handles unborn repos (after interrupted `git init`)
+ * via `symbolic-ref HEAD` instead of failing with `pathspec 'main' did not match`.
+ */
+export async function ensureBaseBranchCheckedOut(cwd, baseBranch, { gitRunner = null } = {}) {
+  const branch = String(baseBranch || '').trim() || 'main';
+  const hasBranch = (await runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { gitRunner, allowNonZero: true })).ok;
+  if (hasBranch) {
+    await runGit(cwd, ['checkout', branch], { gitRunner });
+    return { switched: true, created: false };
+  }
+  const hasHead = (await runGit(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD'], { gitRunner, allowNonZero: true })).ok;
+  if (!hasHead) {
+    await runGit(cwd, ['symbolic-ref', 'HEAD', `refs/heads/${branch}`], { gitRunner });
+    return { switched: true, created: true };
+  }
+  const cur = await runGit(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'], { gitRunner, allowNonZero: true });
+  const curName = cur.ok ? cur.stdout.trim() : '';
+  throw new Error(
+    `В git-репозитории XML-папки нет базовой ветки «${branch}», а текущая ветка «${curName || '?'}» уже содержит коммиты. `
+    + `Укажите в профиле Хранилища правильную базовую ветку или переименуйте ветку: git branch -m ${curName || '<ветка>'} ${branch}.`,
+  );
 }
 
 async function collectWorkspaceChangedFiles(workspaceDir, baseBranch = 'main', { gitRunner = null } = {}) {
@@ -952,17 +1146,124 @@ function isFileLockErrorText(text = '') {
 // 1C errors where objects were NOT loaded even though the process exited with code 0
 export const ONEC_LOAD_ERROR_RX = /(?:Неизвестный объект метаданных|Unknown metadata object|не найден в конфигурации|не соответствует конфигурации)/i;
 
+// Non-retryable 1C load failures where repeating the same command is pointless
+export const ONEC_FATAL_LOG_RX = /(?:Нарушена целостность структуры конфигурации|редактирование объекта метаданных[^\r\n]*запрещено|требуется разблокировать все объекты|Длина ключа индекса превышает)/i;
+
 /**
- * Throws an error if a zero-exit 1cv8/ibcmd log contains a metadata load error.
+ * Throws an error if a zero-exit 1cv8/ibcmd log contains a metadata or fatal load error.
  * Must be called on the FULL untruncated log BEFORE slicing to 6000 chars.
  */
 export function throwIfOnecLoadLogHasError(text = '', toolLabel = '1С') {
   const src = String(text || '');
-  if (!ONEC_LOAD_ERROR_RX.test(src)) return;
-  const line = src.split(/\r?\n/).find((l) => ONEC_LOAD_ERROR_RX.test(l)) || '';
+  const rx = ONEC_LOAD_ERROR_RX.test(src) ? ONEC_LOAD_ERROR_RX : (ONEC_FATAL_LOG_RX.test(src) ? ONEC_FATAL_LOG_RX : null);
+  if (!rx) return;
+  const line = src.split(/\r?\n/).find((l) => rx.test(l)) || '';
   const err = new Error(`${toolLabel} завершился с кодом 0, но в журнале загрузки есть ошибка: ${line.trim()}`);
   err.stderr = `${err.message}\n${src}`;
   throw err;
+}
+
+export const ONEC_TIMEOUT_DEFAULT_SEC = Object.freeze({ partial: 3600, full: 10800 });
+export const ONEC_TIMEOUT_MAX_SEC = 14400;
+
+export function resolveOnecTimeoutSec(kind = 'full', timeoutSec) {
+  const def = ONEC_TIMEOUT_DEFAULT_SEC[kind] || ONEC_TIMEOUT_DEFAULT_SEC.full;
+  const req = Number(timeoutSec);
+  const val = Number.isFinite(req) && req > 0 ? req : def;
+  return Math.max(30, Math.min(ONEC_TIMEOUT_MAX_SEC, Math.round(val)));
+}
+
+export function resolveOnecTimeoutMs(kind = 'full', timeoutSec) {
+  return resolveOnecTimeoutSec(kind, timeoutSec) * 1000;
+}
+
+const ONEC_LOAD_FAILURES = [
+  {
+    code: 'config_broken',
+    rx: /Нарушена целостность структуры конфигурации/i,
+    retryable: false,
+    hint: 'Конфигурация Базы Б повреждена: apply, --partial и выгрузка будут падать с той же ошибкой. Не повторяйте операцию. Восстановите Базу Б (из .dt или полной загрузкой через Конфигуратор: devBaseApplyEngine: "designer", fullImport: true).',
+  },
+  {
+    code: 'support_locked',
+    rx: /редактирование объекта метаданных[^\r\n]*запрещено/i,
+    retryable: false,
+    hint: 'Объект типовой конфигурации стоит на замке поддержки, поэтому частичная загрузка (--partial / -files) для него невозможна и повтор не поможет. Варианты: полная загрузка (fullImport: true) или включить редактирование объекта с сохранением поддержки.',
+  },
+  {
+    code: 'objects_locked',
+    rx: /требуется разблокировать все объекты/i,
+    retryable: false,
+    hint: 'ibcmd не заменяет конфигурацию Базы Б, пока в ней есть объекты на замке поддержки или захваченные объекты. Загрузите через Конфигуратор (devBaseApplyEngine: "designer") или снимите замки в Базе Б.',
+  },
+  {
+    code: 'filedb_index_limit',
+    rx: /Длина ключа индекса превышает/i,
+    retryable: false,
+    hint: 'Файловая база не подходит для этой конфигурации (превышена длина ключа индекса). Используйте серверную Базу Б.',
+  },
+  {
+    code: 'predefined_mismatch',
+    rx: /Ссылка на неизвестный предопределенный элемент|unknown predefined/i,
+    retryable: false,
+    hint: 'Предопределённые элементы в XML и в Базе Б не совпадают (в Базе Б другая конфигурация или загрузка с нуля в серверную базу). При полной загрузке в серверную Базу Б автоматически пробуется путь через файловую базу и .cf; если и он не прошёл — Конфигуратор (allowDesignerFallback: true).',
+  },
+];
+
+/** Recognizes a known non-retryable 1C load failure in output: `{ code, retryable, hint }` or `null`. */
+export function classifyOnecLoadFailure(text = '') {
+  const src = String(text || '');
+  const hit = ONEC_LOAD_FAILURES.find((f) => f.rx.test(src));
+  return hit ? { code: hit.code, retryable: hit.retryable, hint: hit.hint } : null;
+}
+
+function onecFailureFields(rawErr = '', forcedCode = '') {
+  const forced = forcedCode ? ONEC_LOAD_FAILURES.find((f) => f.code === forcedCode) : null;
+  const info = forced
+    ? { code: forced.code, retryable: forced.retryable, hint: forced.hint }
+    : classifyOnecLoadFailure(rawErr);
+  if (info) return { errorCode: info.code, retryable: info.retryable, hint: info.hint };
+  const classified = classify1cOperationError(rawErr);
+  if (classified && classified.code !== 'UNKNOWN_1C_ERROR') {
+    return {
+      errorCode: classified.code,
+      stopFurtherWrites: classified.stopFurtherWrites,
+      hint: classified.hint,
+    };
+  }
+  return {};
+}
+
+export const DESIGNER_FALLBACK_CONFIRM_FILES = 20000;
+
+function designerFallbackConfirmFiles() {
+  const env = Number(process.env.ONEC_DESIGNER_FALLBACK_CONFIRM_FILES);
+  return Number.isFinite(env) && env > 0 ? Math.floor(env) : DESIGNER_FALLBACK_CONFIRM_FILES;
+}
+const LARGE_CFG_REFERENCE_FILES = 55000;
+const LARGE_CFG_REFERENCE_DESIGNER_MIN = 90;
+
+function countFilesUpTo(dir, limit) {
+  let count = 0;
+  const stack = [dir];
+  while (stack.length > 0 && count <= limit) {
+    const cur = stack.pop();
+    let entries = [];
+    try {
+      entries = readdirSync(cur, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      if (e.isDirectory()) {
+        if (e.name !== '.git') stack.push(join(cur, e.name));
+      } else {
+        count += 1;
+        if (count > limit) break;
+      }
+    }
+  }
+  return count;
 }
 
 export function buildIbcmdSandboxImportArgs({
@@ -976,9 +1277,7 @@ export function buildIbcmdSandboxImportArgs({
   password = '',
   fullImport = false,
   extensionName = '',
-  threads = 3,
 } = {}) {
-  const safeThreads = Math.max(1, Math.min(16, Number(threads) || 3));
   const auth = [];
   const cleanAuth = String(authMode || 'auto').trim().toLowerCase();
   if (cleanAuth !== 'os' && cleanAuth !== 'none') {
@@ -992,11 +1291,41 @@ export function buildIbcmdSandboxImportArgs({
   const cleanExt = String(extensionName || '').trim();
   const extFlags = cleanExt ? [`--extension=${cleanExt}`] : [];
   const baseFlags = [targetFlag, `--data=${resolve(dataDir)}`, ...auth, ...extFlags];
+  // NOTE: Do NOT pass `--threads=N` to `ibcmd infobase config import` / `import files`:
+  // 1C 8.3.x ibcmd rejects `--threads` on `import` (only `config export` accepts `--threads`).
   const importArgs = fullImport
-    ? ['infobase', 'config', 'import', ...baseFlags, `--threads=${safeThreads}`, resolve(workspaceDir)]
-    : ['infobase', 'config', 'import', 'files', ...baseFlags, `--threads=${safeThreads}`, `--base-dir=${resolve(workspaceDir)}`, '--partial', ...normalizeRelativeXmlFiles(files)];
+    ? ['infobase', 'config', 'import', ...baseFlags, resolve(workspaceDir)]
+    : ['infobase', 'config', 'import', 'files', ...baseFlags, `--base-dir=${resolve(workspaceDir)}`, '--partial', ...normalizeRelativeXmlFiles(files)];
   const applyArgs = ['infobase', 'config', 'apply', ...baseFlags, '--force'];
-  return { importArgs, applyArgs };
+  return { importArgs, applyArgs, baseFlags };
+}
+
+/**
+ * Full XML import into a server Base B via a temporary local file infobase -> `.cf` -> `config load`.
+ * Works around server-side `ibcmd` XML parser errors on predefined elements / data paths.
+ */
+export async function importXmlViaFileBase({ runner, ibcmdPath, workspaceDir, workDir, baseFlags = [], runOpts = {}, logs = [], prefix = '' } = {}) {
+  const fbDir = join(workDir, 'via-file-base');
+  const fbData = join(workDir, 'via-file-data');
+  const cfPath = join(workDir, 'via-file-base.cf');
+  const fb = [`--db-path=${resolve(fbDir)}`, `--data=${resolve(fbData)}`];
+  const step = async (label, argv) => {
+    const started = Date.now();
+    const res = await runner(ibcmdPath, argv, runOpts);
+    throwIfOnecLoadLogHasError(String(res?.stdout || res?.stderr || ''), `ibcmd (${label})`);
+    logs.push(`${prefix}ibcmd ${label}: ${((Date.now() - started) / 1000).toFixed(1)} с`);
+    return res;
+  };
+  try {
+    await step('файловая база: создание', ['infobase', 'create', ...fb, '--create-database']);
+    await step('файловая база: импорт XML', ['infobase', 'config', 'import', ...fb, resolve(workspaceDir)]);
+    await step('файловая база: сохранение .cf', ['infobase', 'config', 'save', ...fb, resolve(cfPath)]);
+    return await step('База Б: загрузка .cf', ['infobase', 'config', 'load', ...baseFlags, resolve(cfPath)]);
+  } finally {
+    for (const p of [fbDir, fbData, cfPath]) {
+      try { rmSync(p, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
 }
 
 /**
@@ -1023,9 +1352,15 @@ export async function executeCrSandboxSync({
   onProgress = null,
   signal = null,
   onSpawnPid = null,
+  resumeContext = null,
 } = {}) {
   const lintRunner = externalLintRunner || developerLintRunner;
+  const selfDeps = {
+    state, vault, resolveSecret, detectedPlatforms, execRunner, gitRunner, ibcmdRunner, spawnRunner,
+    processChecker, processKiller, externalLintRunner, developerLintRunner, sessionCwd, onProgress, signal, onSpawnPid,
+  };
   const runCrRepoOperation = (opts = {}) => executeCrRepoOperation({
+    ...(processChecker ? { processChecker } : {}),
     ...opts,
     ...(resolveSecret ? { resolveSecret } : {}),
     ...(signal ? { signal } : {}),
@@ -1136,9 +1471,21 @@ export async function executeCrSandboxSync({
     }
   }
 
+  // All CR addresses belonging to this profile (main CF + CFE extensions)
+  const profileRepoAddresses = new Set(
+    [
+      targetRepoAddress,
+      ...(Array.isArray(crConn.bindings) ? crConn.bindings : []).map((b) => (
+        b?.repoHost && b?.repoName ? `tcp://${b.repoHost}:${b.repoPort || crConn.repoPort || 1542}/${b.repoName}` : ''
+      )),
+    ].filter(Boolean).map((a) => String(a).trim().toLowerCase()),
+  );
+  const isForeignRepoAddress = (addr) => Boolean(addr) && profileRepoAddresses.size > 0
+    && !profileRepoAddresses.has(String(addr).trim().toLowerCase());
+
   const checkWorkspaceRepoMatch = (absWs) => {
     const meta = readSyncMeta(absWs);
-    if (meta?.repoAddress && targetRepoAddress && meta.repoAddress.trim().toLowerCase() !== targetRepoAddress.trim().toLowerCase()) {
+    if (meta?.repoAddress && targetRepoAddress && isForeignRepoAddress(meta.repoAddress)) {
       return {
         ok: false,
         repoMismatch: true,
@@ -1155,6 +1502,8 @@ export async function executeCrSandboxSync({
     const wsExists = Boolean(workspaceDir) && existsSync(workspaceDir);
     const hasGit = wsExists && existsSync(join(workspaceDir, '.git'));
     const hasConfigDumpInfo = wsExists && existsSync(join(workspaceDir, 'ConfigDumpInfo.xml'));
+    const cfXmlDir = crConn.workspaceLayout === 'multi_root' ? join(workspaceDir || '', 'src', 'cf') : (workspaceDir || '');
+    const hasConfigurationXml = wsExists && existsSync(join(cfXmlDir, 'Configuration.xml'));
     let currentBranch = '';
     let dirtyFiles = [];
     let changedSinceBase = [];
@@ -1181,13 +1530,16 @@ export async function executeCrSandboxSync({
     if (!crConn.repoName) issues.push('Не задано имя Хранилища 1С (repoName).');
     if (!crConn.ibFilePath && (!crConn.ibServer || !crConn.ibRef)) issues.push('Не задана База А (привязанная к ХР).');
     if (!workspaceDir) issues.push('Не задана локальная XML-папка (workspaceDir).');
-    if (hasGit && syncMeta?.repoAddress && targetRepoAddress && syncMeta.repoAddress.trim().toLowerCase() !== targetRepoAddress.trim().toLowerCase()) {
+    if (hasGit && syncMeta?.repoAddress && targetRepoAddress && isForeignRepoAddress(syncMeta.repoAddress)) {
       issues.push(`XML-папка привязана к другому ХР (${syncMeta.repoAddress} ≠ ${targetRepoAddress}).`);
     }
     if (!distinctCheck.ok) issues.push(distinctCheck.error);
     else if (isFileBaseB && !devBaseExists) issues.push(`Каталог Базы Б не найден на диске: ${devBasePath}`);
     if (applyEngine === 'ibcmd' && !ibcmdExists) issues.push('Не найден ibcmd.exe (укажите платформу 1С или путь к ibcmd.exe).');
     if (applyEngine === 'designer' && !platform1cExists) issues.push('Не найден 1cv8.exe для загрузки в серверную Базу Б через Конфигуратор.');
+    if (hasGit && !hasConfigurationXml) {
+      issues.push(`XML-папка под git, но в «${cfXmlDir}» нет Configuration.xml${hasConfigDumpInfo ? '' : ' и ConfigDumpInfo.xml'}: выгрузка из Хранилища пустая или не завершилась. Не выполняйте apply_dev/prepare_cr_push — повторите sync_workspace${isNetworkLikeDumpDir(cfXmlDir) ? ' (каталог на сетевом диске: проверьте, что он доступен процессу 1cv8.exe, или укажите UNC/локальный путь)' : ''}.`);
+    }
 
     const sandboxState = wsExists && hasGit ? readCrSandboxState(workspaceDir) : { baseCrVersions: {}, lockedByUs: {}, baseAOccupiedBySlot: null };
     return {
@@ -1216,6 +1568,7 @@ export async function executeCrSandboxSync({
         workspaceExists: wsExists,
         hasGit,
         hasConfigDumpInfo,
+        hasConfigurationXml,
         currentBranch,
         baseBranch: syncMeta?.baseBranch || baseBranch,
         dirtyCount: dirtyFiles.length,
@@ -1245,9 +1598,9 @@ export async function executeCrSandboxSync({
       },
       activeJob: (() => {
         const aj = workspaceDir ? findActiveJobForWorkspace(workspaceDir, { processChecker }) : null;
-        if (!aj || aj.record?.status !== 'running') return null;
+        if (!aj || !['running', 'starting'].includes(aj.record?.status)) return null;
         const ev = evaluateJobProgress(aj.record, { processChecker });
-        return ev.status === 'running' ? { jobId: aj.record.jobId, operation: aj.record.operation, pid: aj.record.platformPid || 0, elapsedSec: ev.elapsedSec, progress: ev.progress, stalled: ev.stalled } : null;
+        return (ev.status === 'running' || ev.status === 'starting') ? { jobId: aj.record.jobId, operation: aj.record.operation, pid: aj.record.platformPid || 0, elapsedSec: ev.elapsedSec, progress: ev.progress, stalled: ev.stalled } : null;
       })(),
     };
   }
@@ -1529,14 +1882,38 @@ export async function executeCrSandboxSync({
     startedAt = Date.now(),
   }) => {
     const incremental = anyIncremental && !anyInitialFullDump;
+    // Exit code 0 does not guarantee XML files were written; verify Configuration.xml before committing.
+    const dumpCheck = verifyDumpedXmlTargets(bindingResults, absWorkspace);
+    if (!dumpCheck.ok) {
+      return {
+        ok: false,
+        operation: opName,
+        profile: prof,
+        workspaceDir: absWorkspace,
+        stage: 'dump_verify',
+        emptyDump: true,
+        crVersion,
+        missingConfigurationXml: dumpCheck.missing,
+        error: dumpCheck.error,
+      };
+    }
     if (!hasGit) {
       await runGit(absWorkspace, ['init'], { gitRunner });
-      await runGit(absWorkspace, ['checkout', '-B', targetBaseBranch], { gitRunner });
+      await ensureBaseBranchCheckedOut(absWorkspace, targetBaseBranch, { gitRunner });
     }
     await runGit(absWorkspace, ['config', 'core.autocrlf', 'false'], { gitRunner, allowNonZero: true });
     await runGit(absWorkspace, ['config', 'core.safecrlf', 'false'], { gitRunner, allowNonZero: true });
     await runGit(absWorkspace, ['config', 'core.longpaths', 'true'], { gitRunner, allowNonZero: true });
     await runGit(absWorkspace, ['config', 'core.quotepath', 'false'], { gitRunner, allowNonZero: true });
+    for (const [key, value] of [
+      ['core.fscache', 'true'],
+      ['core.preloadindex', 'true'],
+      ['core.untrackedCache', 'true'],
+      ['feature.manyFiles', 'true'],
+    ]) {
+      await runGit(absWorkspace, ['config', key, value], { gitRunner, allowNonZero: true });
+    }
+    const heavyGitTimeoutMs = Math.max(600, Math.min(3600, Number(args?.timeoutSec) || 3600)) * 1000;
 
     const nameCheck = await runGit(absWorkspace, ['config', 'user.name'], { gitRunner, allowNonZero: true });
     if (!nameCheck.ok || !nameCheck.stdout.trim()) {
@@ -1547,28 +1924,55 @@ export async function executeCrSandboxSync({
       await runGit(absWorkspace, ['config', 'user.email', 'dev-sandbox@local.invalid'], { gitRunner });
     }
 
-    await runGit(absWorkspace, ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', 'add', '-A'], { gitRunner });
+    await runGit(absWorkspace, ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', 'add', '-A'], { gitRunner, timeoutMs: heavyGitTimeoutMs });
     const hasHead = (await runGit(absWorkspace, ['rev-parse', '--verify', 'HEAD'], { gitRunner, allowNonZero: true })).ok;
-    const stagedDiff = await runGit(absWorkspace, ['diff', '--cached', '--quiet'], { gitRunner, allowNonZero: true });
+    const stagedDiff = await runGit(absWorkspace, ['diff', '--cached', '--quiet'], { gitRunner, allowNonZero: true, timeoutMs: heavyGitTimeoutMs });
     const commitMsg = crVersion > 0 ? `sync: CR v${crVersion}` : `sync: CR ${new Date().toISOString().slice(0, 16)}`;
     let committed = false;
-    if (!hasHead || !stagedDiff.ok) {
-      await runGit(absWorkspace, ['commit', '-m', commitMsg, ...(hasHead ? [] : ['--allow-empty'])], { gitRunner });
+    if (!hasHead && stagedDiff.ok) {
+      return {
+        ok: false,
+        operation: opName,
+        profile: prof,
+        workspaceDir: absWorkspace,
+        stage: 'git_commit',
+        emptyDump: true,
+        crVersion,
+        error: `Выгрузка из Хранилища не дала ни одного файла в «${absWorkspace}»: фиксировать нечего, коммит «${commitMsg}» не создан. Проверьте журнал выгрузки 1С и повторите sync_workspace.`,
+      };
+    }
+    if (!stagedDiff.ok) {
+      await runGit(absWorkspace, ['commit', '-m', commitMsg], { gitRunner, timeoutMs: heavyGitTimeoutMs });
       committed = true;
     }
 
     const revRes = await runGit(absWorkspace, ['rev-parse', 'HEAD'], { gitRunner });
     const baseCommit = revRes.stdout.trim();
 
+    const prevMeta = readSyncMeta(absWorkspace);
+    const prevRepoAddresses = prevMeta?.repoAddresses && typeof prevMeta.repoAddresses === 'object'
+      ? prevMeta.repoAddresses
+      : {};
+    const nextRepoAddresses = { ...prevRepoAddresses };
+    for (const r of (Array.isArray(bindingResults) ? bindingResults : [])) {
+      if (r?.bindingId && r?.repoAddress) {
+        nextRepoAddresses[r.bindingId] = r.repoAddress;
+      }
+    }
+    const cfBindingResult = (Array.isArray(bindingResults) ? bindingResults : []).find((r) => r?.kind === 'cf' && r?.repoAddress);
+    const effectiveRepoAddress = cfBindingResult?.repoAddress || repoAddress || prevMeta?.repoAddress || '';
+
     writeSyncMeta(absWorkspace, {
       profileId: prof?.id || '',
       baseBranch: targetBaseBranch,
       baseCommit,
       crVersion,
-      repoAddress,
+      repoAddress: effectiveRepoAddress,
+      repoAddresses: nextRepoAddresses,
       syncedAt: new Date().toISOString(),
     });
     writeCrSandboxState(absWorkspace, { baseCrVersions: baseCrVersionsUpdate });
+    clearSyncPending(absWorkspace);
 
     let activeBranch = targetBaseBranch;
     if (cleanTaskBranch) {
@@ -1586,7 +1990,8 @@ export async function executeCrSandboxSync({
       operation: opName,
       profile: prof,
       workspaceDir: absWorkspace,
-      repoAddress,
+      repoAddress: effectiveRepoAddress,
+      repoAddresses: nextRepoAddresses,
       baseBranch: targetBaseBranch,
       branch: activeBranch,
       baseCommit,
@@ -1622,6 +2027,21 @@ export async function executeCrSandboxSync({
     const { jobFile, record } = found;
     const jobWs = record.workspaceDir || absWs;
 
+    // Re-dispatch in the job's own CR profile when job_status was called without profileId under a different active profile.
+    if (record.profileId && !args.profileId && !args.__jobProfileRedispatch
+      && String(resolvedProfile?.id || '') !== String(record.profileId)) {
+      const own = await executeCrSandboxSync({
+        ...selfDeps,
+        args: { ...args, operation: op, profileId: record.profileId, __jobProfileRedispatch: true },
+      });
+      if (own?.ok !== false || own?.jobId) return own;
+    }
+
+    // Follow CF -> CFE chained continuation jobs transparently.
+    if (record.chainedJobId && record.chainedJobId !== record.jobId) {
+      return executeCrSandboxSync({ ...selfDeps, args: { ...args, operation: op, jobId: record.chainedJobId } });
+    }
+
     if (op === 'job_cancel') {
       const kRes = killTrackedProcess(record.platformPid, /1cv8|ibcmd|powershell|pwsh/i, { processChecker, processKiller });
       if (record.wrapperPid) {
@@ -1629,14 +2049,17 @@ export async function executeCrSandboxSync({
       }
       writeJobRecordAtomic(jobFile, {
         status: 'cancelled',
+        statusSetBy: 'node',
         finishedAt: new Date().toISOString(),
         error: 'Остановлено пользователем (job_cancel).',
       });
       clearActiveJobPointer(jobWs, record.jobId);
+      if (record.baseKey) clearActiveJobPointer(record.baseKey, record.jobId);
       return {
         ok: true,
         operation: op,
         status: 'cancelled',
+        inProgress: false,
         jobId: record.jobId,
         killed: Boolean(kRes?.killed),
         pid: Number(record.platformPid || 0),
@@ -1645,7 +2068,7 @@ export async function executeCrSandboxSync({
     }
 
     const ev = evaluateJobProgress(record, { processChecker, stallThresholdSec: args.stallThresholdSec || 300 });
-    if (ev.status === 'running') {
+    if (ev.status === 'running' || ev.status === 'starting') {
       writeJobRecordAtomic(jobFile, {
         lastProgress: ev.progress,
         lastActivityAt: ev.lastActivityAt,
@@ -1654,6 +2077,7 @@ export async function executeCrSandboxSync({
         ok: true,
         operation: op,
         status: 'in_progress',
+        inProgress: true,
         jobId: record.jobId,
         profile: resolvedProfile,
         workspaceDir: jobWs,
@@ -1666,58 +2090,158 @@ export async function executeCrSandboxSync({
         progress: ev.progress,
         summary: ev.stalled
           ? `Внимание: процесс 1cv8.exe (PID=${record.platformPid || '?'}, jobId=${record.jobId}) не проявляет активности уже ${ev.idleSec} с (файлов: ${ev.progress.filesCount}). Возможно зависание или модальное окно; можно прервать через job_cancel.`
-          : `Выгрузка 1cv8.exe продолжается (PID=${record.platformPid || '?'}, прошло ${ev.elapsedSec} с, файлов в XML: ${ev.progress.filesCount}, новых: +${ev.progress.deltaFiles}).`,
+          : (ev.status === 'starting'
+            ? `Фоновая выгрузка запускается (jobId=${record.jobId}, прошло ${ev.elapsedSec} с): процесс 1cv8.exe ещё не отметился. XML пока не выгружен — не переходите к apply_dev.`
+            : `Выгрузка 1cv8.exe продолжается (PID=${record.platformPid || '?'}, прошло ${ev.elapsedSec} с, файлов в XML: ${ev.progress.filesCount}, новых: +${ev.progress.deltaFiles}). XML ещё не готов — не переходите к apply_dev.`),
         nextAction: ev.stalled
           ? `Проверьте состояние или остановите зависшую задачу: onec_cr_sandbox_sync({ operation: "job_cancel", jobId: "${record.jobId}" }).`
           : `Подождите 30–60 с и проверьте снова: onec_cr_sandbox_sync({ operation: "job_status", jobId: "${record.jobId}" }).`,
       };
     }
 
-    if (ev.status === 'failed' || ev.status === 'cancelled') {
-      writeJobRecordAtomic(jobFile, { status: ev.status, error: ev.error || record.error || '' });
+    const failJob = (status, errorText) => {
+      const err = String(errorText || 'Операция 1cv8.exe завершилась с ошибкой.');
+      const hint = explainCrAccessError(err);
+      const fullErr = hint && !err.includes(hint) ? `${err}\n${hint}` : err;
+      writeJobRecordAtomic(jobFile, { status, statusSetBy: 'node', error: fullErr });
       clearActiveJobPointer(jobWs, record.jobId);
+      if (record.baseKey) clearActiveJobPointer(record.baseKey, record.jobId);
       return {
         ok: false,
         operation: op,
-        status: ev.status,
+        status,
+        inProgress: false,
         jobId: record.jobId,
         profile: resolvedProfile,
-        error: ev.error || record.error || record.logTail || 'Операция 1cv8.exe завершилась с ошибкой.',
+        error: fullErr,
       };
+    };
+
+    if (ev.status === 'failed' || ev.status === 'cancelled') {
+      return failJob(ev.status, ev.error || record.error || record.logTail);
     }
+
+    if (ev.status !== 'completed') {
+      return failJob('failed', `Неизвестный статус фоновой задачи 1С «${ev.status}» — результат выгрузки не подтверждён.`);
+    }
+
+    if (record.baseKey) clearActiveJobPointer(record.baseKey, record.jobId);
 
     if (record.finalResult) {
       clearActiveJobPointer(jobWs, record.jobId);
-      return { ...record.finalResult, operation: op, jobId: record.jobId, finalizedFromBackgroundJob: true };
+      return { ...record.finalResult, operation: op, jobId: record.jobId, inProgress: false, finalizedFromBackgroundJob: true };
+    }
+
+    const bgLogTail = redactSecretsInText(String(record.logTail || ''), 24000);
+    const bgFailureLine = detectCrFailureInOutput(bgLogTail, { operation: record.operation || 'dump-files' });
+    if (bgFailureLine) {
+      return failJob('failed', `1cv8 сообщил об ошибке, хотя код завершения нулевой: ${bgFailureLine}\n${bgLogTail.trim()}`.trim());
     }
 
     if (record.continuation && jobWs) {
-      const cont = record.continuation;
-      const doneResults = Array.isArray(cont.completedBindingResults) ? [...cont.completedBindingResults] : [];
-      if (record.currentBindingResult) {
-        doneResults.push(record.currentBindingResult);
+      // Serialize concurrent job_status finalizations for the same workspace (avoids git index.lock / duplicate commits).
+      const lockKey = resolve(jobWs).toLowerCase();
+      const inFlight = SYNC_FINALIZE_LOCKS.get(lockKey);
+      if (inFlight) {
+        try { await inFlight; } catch { /* ignore */ }
+        const again = findJobById(record.jobId, jobWs);
+        if (again?.record?.finalResult) {
+          return { ...again.record.finalResult, operation: op, jobId: record.jobId, inProgress: false, finalizedFromBackgroundJob: true };
+        }
+        if (again?.record?.chainedJobId) {
+          return executeCrSandboxSync({ ...selfDeps, args: { ...args, operation: 'job_status', jobId: again.record.chainedJobId } });
+        }
+        if (again?.record?.statusSetBy === 'node' && again.record.status === 'failed') {
+          return { ok: false, operation: op, status: 'failed', inProgress: false, jobId: record.jobId, profile: resolvedProfile, error: again.record.error || 'Фиксация выгрузки не выполнена.' };
+        }
       }
-      const fin = await finalizeSyncWorkspace({
-        opName: op,
-        absWorkspace: jobWs,
-        hasGit: existsSync(join(jobWs, '.git')),
-        baseBranch: cont.baseBranch || baseBranch,
-        cleanTaskBranch: cont.cleanTaskBranch || '',
-        repoUser: cont.repoUser || crConn.repoUser || '',
-        resolvedProfile,
-        crVersion: cont.crVersion || 0,
-        baseCrVersionsUpdate: cont.baseCrVersionsUpdate || {},
-        anyIncremental: Boolean(cont.anyIncremental),
-        anyInitialFullDump: Boolean(cont.anyInitialFullDump),
-        usedExportEngine: 'designer',
-        exportFallbackReason: cont.exportFallbackReason || '',
-        bindingResults: doneResults,
-        repoAddress: cont.lastRepoAddress || record.repoAddress || '',
-        startedAt: cont.startedAt || Date.now(),
-      });
-      writeJobRecordAtomic(jobFile, { finalResult: fin, status: 'completed' });
-      clearActiveJobPointer(jobWs, record.jobId);
-      return { ...fin, jobId: record.jobId, finalizedFromBackgroundJob: true };
+      let releaseLock = () => {};
+      SYNC_FINALIZE_LOCKS.set(lockKey, new Promise((r) => { releaseLock = r; }));
+      try {
+        const cont = record.continuation;
+        const doneResults = Array.isArray(cont.completedBindingResults) ? [...cont.completedBindingResults] : [];
+        if (record.currentBindingResult) {
+          doneResults.push(record.currentBindingResult);
+        }
+        const remaining = Array.isArray(cont.remainingBindingIds) ? cont.remainingBindingIds.filter(Boolean) : [];
+        if (remaining.length > 0) {
+          const chained = await executeCrSandboxSync({
+            ...selfDeps,
+            args: {
+              operation: 'sync_workspace',
+              ...(record.profileId ? { profileId: record.profileId } : {}),
+              workspaceDir: jobWs,
+              targets: remaining,
+              ...(args.syncWaitSec !== undefined ? { syncWaitSec: args.syncWaitSec } : {}),
+              ...(args.timeoutSec ? { timeoutSec: args.timeoutSec } : {}),
+            },
+            resumeContext: {
+              chainedFromJobId: record.jobId,
+              completedBindingResults: doneResults,
+              baseCrVersionsUpdate: cont.baseCrVersionsUpdate || {},
+              crVersion: cont.crVersion || 0,
+              anyIncremental: Boolean(cont.anyIncremental),
+              anyInitialFullDump: Boolean(cont.anyInitialFullDump),
+              exportFallbackReason: cont.exportFallbackReason || '',
+              lastRepoAddress: cont.lastRepoAddress || '',
+              rootRepoAddress: cont.rootRepoAddress || '',
+              startedAt: cont.startedAt || Date.now(),
+            },
+          });
+          if (chained?.inProgress && chained.jobId) {
+            writeJobRecordAtomic(jobFile, { status: 'completed', statusSetBy: 'node', chainedJobId: chained.jobId });
+            return { ...chained, operation: op, inProgress: true, chainedFromJobId: record.jobId };
+          }
+          if (!chained?.ok) {
+            const failed = failJob('failed', `Выгрузка оставшихся привязок (${remaining.join(', ')}) не удалась: ${chained?.error || 'ошибка'}`);
+            return { ...chained, ...failed, remainingBindingIds: remaining };
+          }
+          writeJobRecordAtomic(jobFile, { finalResult: chained, status: 'completed', statusSetBy: 'node' });
+          clearActiveJobPointer(jobWs, record.jobId);
+          return { ...chained, operation: op, jobId: record.jobId, inProgress: false, finalizedFromBackgroundJob: true };
+        }
+        const cfDone = doneResults.find((r) => r?.kind === 'cf' && r?.repoAddress);
+        const prevMeta = readSyncMeta(jobWs);
+        const rootRepoAddress = cont.rootRepoAddress || cfDone?.repoAddress || prevMeta?.repoAddress || targetRepoAddress || cont.lastRepoAddress || record.repoAddress || '';
+        let fin;
+        try {
+          fin = await finalizeSyncWorkspace({
+            opName: op,
+            absWorkspace: jobWs,
+            hasGit: existsSync(join(jobWs, '.git')),
+            baseBranch: cont.baseBranch || baseBranch,
+            cleanTaskBranch: cont.cleanTaskBranch || '',
+            repoUser: cont.repoUser || crConn.repoUser || '',
+            resolvedProfile,
+            crVersion: cont.crVersion || 0,
+            baseCrVersionsUpdate: cont.baseCrVersionsUpdate || {},
+            anyIncremental: Boolean(cont.anyIncremental),
+            anyInitialFullDump: Boolean(cont.anyInitialFullDump),
+            usedExportEngine: 'designer',
+            exportFallbackReason: cont.exportFallbackReason || '',
+            bindingResults: doneResults,
+            repoAddress: rootRepoAddress,
+            startedAt: cont.startedAt || Date.now(),
+          });
+        } catch (finErr) {
+          fin = { ok: false, stage: 'git_finalize', error: String(finErr?.message || finErr) };
+        }
+        if (!fin.ok) {
+          const stage = fin.stage || 'git_finalize';
+          const dumpStatus = stage === 'dump_verify' || fin.emptyDump ? 'empty' : 'completed';
+          const errText = dumpStatus === 'completed'
+            ? `Выгрузка 1cv8.exe (jobId=${record.jobId}) завершилась, XML на диске; ошибка на следующем этапе — фиксация снимка в git (${stage}): ${fin.error}`
+            : fin.error;
+          const failed = failJob('failed', errText);
+          return { ...fin, ...failed, stage, dumpStatus, finalizedFromBackgroundJob: true };
+        }
+        writeJobRecordAtomic(jobFile, { finalResult: fin, status: 'completed', statusSetBy: 'node' });
+        clearActiveJobPointer(jobWs, record.jobId);
+        return { ...fin, jobId: record.jobId, inProgress: false, finalizedFromBackgroundJob: true };
+      } finally {
+        SYNC_FINALIZE_LOCKS.delete(lockKey);
+        releaseLock();
+      }
     }
 
     clearActiveJobPointer(jobWs, record.jobId);
@@ -1725,9 +2249,10 @@ export async function executeCrSandboxSync({
       ok: true,
       operation: op,
       status: 'completed',
+      inProgress: false,
       jobId: record.jobId,
       profile: resolvedProfile,
-      stdout: redactSecretsInText(String(record.logTail || ''), 24000),
+      stdout: bgLogTail,
       summary: `Фоновая операция 1cv8.exe (${record.jobId}) успешно завершена.`,
     };
   }
@@ -1750,11 +2275,28 @@ export async function executeCrSandboxSync({
 
     const startedAt = Date.now();
     const absWorkspace = resolve(workspaceDir);
+    if (!args.skipDiskPreflight) {
+      const minFreeGb = Number.isFinite(Number(args.minFreeGb)) ? Number(args.minFreeGb) : 2;
+      const diskCheck = checkDiskHeadroom([
+        { label: 'workspace', path: absWorkspace, minFreeGb },
+        { label: 'TEMP', path: tmpdir(), minFreeGb },
+      ]);
+      if (!diskCheck.ok) {
+        return {
+          ok: false,
+          operation: op,
+          profile: resolvedProfile,
+          code: diskCheck.code,
+          diskChecks: diskCheck.checks,
+          error: diskCheck.error,
+        };
+      }
+    }
 
     const existingActive = findActiveJobForWorkspace(absWorkspace, { processChecker });
-    if (existingActive?.record?.status === 'running' && existingActive.alive) {
+    if (['running', 'starting'].includes(existingActive?.record?.status) && existingActive.alive) {
       const ev = evaluateJobProgress(existingActive.record, { processChecker, stallThresholdSec: args.stallThresholdSec || 300 });
-      if (ev.status === 'running') {
+      if (ev.status === 'running' || ev.status === 'starting') {
         writeJobRecordAtomic(existingActive.jobFile, {
           lastProgress: ev.progress,
           lastActivityAt: ev.lastActivityAt,
@@ -1763,6 +2305,7 @@ export async function executeCrSandboxSync({
           ok: true,
           operation: op,
           status: 'in_progress',
+          inProgress: true,
           alreadyRunning: true,
           jobId: existingActive.record.jobId,
           profile: resolvedProfile,
@@ -1785,10 +2328,15 @@ export async function executeCrSandboxSync({
         return { ok: false, operation: op, profile: resolvedProfile, ...repoMatch };
       }
       const hasHeadBeforeSync = (await runGit(absWorkspace, ['rev-parse', '--verify', 'HEAD'], { gitRunner, allowNonZero: true })).ok;
-      if (hasHeadBeforeSync) {
+      if (hasHeadBeforeSync && !resumeContext) {
         const stRes = await runGit(absWorkspace, ['-c', 'core.quotepath=false', 'status', '--porcelain'], { gitRunner, allowNonZero: true });
         const dirtyLines = stRes.ok ? stRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
-        if (dirtyLines.length > 0) {
+        let ownUnfinishedDump = false;
+        if (dirtyLines.length > 0 && readSyncPending(absWorkspace)) {
+          const curBranch = (await runGit(absWorkspace, ['rev-parse', '--abbrev-ref', 'HEAD'], { gitRunner, allowNonZero: true })).stdout.trim();
+          ownUnfinishedDump = curBranch === baseBranch;
+        }
+        if (dirtyLines.length > 0 && !ownUnfinishedDump) {
           return {
             ok: false,
             operation: op,
@@ -1822,17 +2370,26 @@ export async function executeCrSandboxSync({
       mkdirSync(absWorkspace, { recursive: true });
     }
     if (hasGit) {
-      await runGit(absWorkspace, ['checkout', baseBranch], { gitRunner });
+      try {
+        await ensureBaseBranchCheckedOut(absWorkspace, baseBranch, { gitRunner });
+      } catch (err) {
+        return { ok: false, operation: op, profile: resolvedProfile, error: String(err?.message || err) };
+      }
+      writeSyncPending(absWorkspace, { startedAt: new Date().toISOString(), baseBranch });
     }
 
-    const bindingResults = [];
-    const baseCrVersionsUpdate = {};
-    let crVersion = 0;
+    const rc = resumeContext && typeof resumeContext === 'object' ? resumeContext : null;
+    const bindingResults = Array.isArray(rc?.completedBindingResults) ? [...rc.completedBindingResults] : [];
+    const baseCrVersionsUpdate = { ...(rc?.baseCrVersionsUpdate || {}) };
+    let crVersion = Number(rc?.crVersion) || 0;
     let usedExportEngine = 'designer';
-    let exportFallbackReason = '';
-    let lastRepoAddress = '';
-    let anyIncremental = false;
-    let anyInitialFullDump = false;
+    let exportFallbackReason = rc?.exportFallbackReason || '';
+    let lastRepoAddress = rc?.lastRepoAddress || '';
+    let cfRepoAddress = rc?.rootRepoAddress || '';
+    let anyIncremental = Boolean(rc?.anyIncremental);
+    let anyInitialFullDump = Boolean(rc?.anyInitialFullDump);
+    const effStartedAt = Number(rc?.startedAt) || startedAt;
+    const settledJobs = [];
 
     for (const b of orderedSyncBindings) {
       const bSubdir = String(b.subdir || '').trim().replace(/^[/\\]+|[/\\]+$/g, '').replace(/\\/g, '/');
@@ -1856,7 +2413,7 @@ export async function executeCrSandboxSync({
         outputPath: targetOutDir,
       });
       const updRes = await runCrRepoOperation({
-        args: { ...bOpArgs, operation: 'update', timeoutSec: Math.max(30, Math.min(3600, Number(args.timeoutSec) || 3600)) },
+        args: { ...bOpArgs, operation: 'update', timeoutSec: Math.max(30, Math.min(CR_UPDATE_TIMEOUT_SEC, Number(args.timeoutSec) || CR_UPDATE_TIMEOUT_SEC)) },
         state,
         vault,
         detectedPlatforms,
@@ -1866,7 +2423,10 @@ export async function executeCrSandboxSync({
       if (!updRes.ok) {
         return { ok: false, operation: op, profile: resolvedProfile, bindingId: b.id, extensionName: b.extensionName || '', stage: 'cr_update', error: updRes.error };
       }
-      lastRepoAddress = updRes.repoAddress;
+      if (!lastRepoAddress || b.kind !== 'cfe') lastRepoAddress = updRes.repoAddress;
+      if (b.kind === 'cf' && updRes.repoAddress) {
+        cfRepoAddress = updRes.repoAddress;
+      }
 
       onProgress?.({
         stage: 'cr_history',
@@ -1890,9 +2450,22 @@ export async function executeCrSandboxSync({
       if (b.kind === 'cf' || crVersion === 0) crVersion = bCrVersion;
       baseCrVersionsUpdate[b.id] = bCrVersion;
 
-      const bIncremental = existsSync(join(targetOutDir, 'ConfigDumpInfo.xml'));
-      if (bIncremental) anyIncremental = true;
-      else anyInitialFullDump = true;
+      const dumpInfoPath = join(targetOutDir, 'ConfigDumpInfo.xml');
+      const bIncremental = existsSync(dumpInfoPath);
+      if (bIncremental) {
+        const dumpInfoCheck = validateConfigDumpInfo(dumpInfoPath);
+        if (!dumpInfoCheck.ok) {
+          return {
+            ok: false,
+            operation: op,
+            profile: resolvedProfile,
+            code: dumpInfoCheck.code,
+            bindingId: b.id,
+            error: dumpInfoCheck.error,
+          };
+        }
+        anyIncremental = true;
+      } else anyInitialFullDump = true;
 
       let bExportEngine = 'designer';
       let bFallbackReason = '';
@@ -1989,29 +2562,88 @@ export async function executeCrSandboxSync({
             password: crConn.ibPwd || '',
           });
           const runner = execRunner || trackedExecFileAsync;
-          await runner(resolvedIbcmd, ibcmdArgs, {
-            timeout: Math.max(30, Math.min(3600, Number(args.timeoutSec) || 3600)) * 1000,
+          const ibcmdRunOpts = {
+            timeout: resolveOnecTimeoutMs('full', args.timeoutSec),
             windowsHide: true,
             maxBuffer: 16 * 1024 * 1024,
-          });
+          };
+          try {
+            await runner(resolvedIbcmd, ibcmdArgs, ibcmdRunOpts);
+          } catch (incErr) {
+            const incInfo = describeProcessFailure(incErr);
+            if (!bIncremental || !IBCMD_FULL_EXPORT_REQUIRED_RX.test(incInfo.haystack) || args.allowFullReexport === false) throw incErr;
+            const keepNames = rawBindings
+              .filter((x) => x.id !== b.id)
+              .map((x) => {
+                const xs = String(x.subdir || '').trim().replace(/^[/\\]+|[/\\]+$/g, '');
+                const xr = x.workspaceDir ? resolve(x.workspaceDir) : absWorkspace;
+                return relative(resolve(targetOutDir), resolve(xs ? join(xr, xs) : xr));
+              })
+              .filter((rel) => rel && !rel.startsWith('..') && !isAbsolute(rel))
+              .map((rel) => rel.split(/[/\\]/)[0]);
+            onProgress?.({
+              stage: 'export_xml',
+              stageLabel: `ibcmd требует полную выгрузку: выгружаю заново во временную папку (${b.extensionName || 'Основная конфигурация'})`,
+              bindingId: b.id,
+              extensionName: b.extensionName || '',
+              outputPath: targetOutDir,
+            });
+            const freshDir = `${resolve(targetOutDir)}.onec-full-${randomUUID().slice(0, 8)}`;
+            mkdirSync(freshDir, { recursive: true });
+            try {
+              const fullArgs = buildIbcmdBaseAExportArgs({
+                configPath: exportCfgPath,
+                dbPath: isFileBaseA ? crConn.ibFilePath : '',
+                dataDir: tmpExportData,
+                workspaceDir: freshDir,
+                incremental: false,
+                threads: args.threads || 3,
+                extensionName: b.extensionName || '',
+                authMode: crConn.ibAuthMode || 'auto',
+                user: crConn.ibUser || '',
+                password: crConn.ibPwd || '',
+              });
+              await runner(resolvedIbcmd, fullArgs, ibcmdRunOpts);
+              replaceDumpDirContents(targetOutDir, freshDir, { keepNames });
+            } catch (fullErr) {
+              try { rmSync(freshDir, { recursive: true, force: true }); } catch { /* ignore */ }
+              throw fullErr;
+            }
+            bFallbackReason = 'ibcmd потребовал полную выгрузку: выполнена полная выгрузка во временную папку с заменой';
+            anyInitialFullDump = true;
+          }
           bExportEngine = 'ibcmd';
         } catch (err) {
-          const msg = redactSecretsInText(String(err?.stderr || err?.stdout || err?.message || err), 600).trim();
-          const isAuthErr = /(?:аутентиф|пользовател|authentication|user|парол)/i.test(msg);
-          const hint = isAuthErr && !String(crConn.ibUser || '').trim()
-            ? 'ibcmd не поддерживает доменный вход 1С (/WA+): укажите 1С-логин и пароль администратора Базы А в профиле ХР, либо явно переключите выгрузку Базы А на Конфигуратор 1cv8.'
-            : 'Проверьте доступ к СУБД и логин/пароль Базы А (или переключите выгрузку Базы А на Конфигуратор 1cv8).';
+          const info = describeProcessFailure(err);
+          const fullRequired = IBCMD_FULL_EXPORT_REQUIRED_RX.test(info.haystack);
+          const isAuthErr = !fullRequired && ONEC_AUTH_FAILURE_RX.test(info.haystack);
+          let hint = '';
+          let errorCode = 'export_failed';
+          if (fullRequired) {
+            errorCode = 'full_export_required';
+            hint = 'ibcmd требует полную выгрузку. Повторите sync_workspace (полная выгрузка выполнится во временную папку с заменой) или удалите ConfigDumpInfo.xml в папке привязки, чтобы выгрузка стала полной.';
+          } else if (isAuthErr) {
+            errorCode = 'auth_failed';
+            hint = !String(crConn.ibUser || '').trim()
+              ? 'ibcmd не поддерживает доменный вход 1С (/WA+): укажите 1С-логин и пароль администратора Базы А в профиле ХР, либо явно переключите выгрузку Базы А на Конфигуратор 1cv8.'
+              : 'Проверьте логин и пароль Базы А и доступ к СУБД в профиле ХР.';
+          } else {
+            hint = 'Причина — в тексте ошибки выше. Если ibcmd стабильно падает на этой привязке, переключите выгрузку Базы А на Конфигуратор 1cv8.';
+          }
           return {
             ok: false,
             operation: op,
             profile: resolvedProfile,
             bindingId: b.id,
+            extensionName: b.extensionName || '',
             stage: 'dump_files',
             exportEngine: 'ibcmd',
-            error: `Ошибка выгрузки Базы А через ibcmd (${msg}). ${hint}`,
+            errorCode,
+            error: `Ошибка выгрузки Базы А через ibcmd, привязка ${b.id}${b.extensionName ? ` (${b.extensionName})` : ' (основная конфигурация)'}:\n${info.text}\n${hint}`,
+            hint,
           };
         } finally {
-          try { rmSync(tmpExportData, { recursive: true, force: true }); } catch { /* ignore */ }
+          removeTempPathRobust(tmpExportData);
         }
       }
 
@@ -2054,7 +2686,9 @@ export async function executeCrSandboxSync({
               anyInitialFullDump,
               exportFallbackReason: bFallbackReason || exportFallbackReason || '',
               lastRepoAddress,
-              startedAt,
+              rootRepoAddress: cfRepoAddress || readSyncMeta(absWorkspace)?.repoAddress || targetRepoAddress || lastRepoAddress,
+              startedAt: effStartedAt,
+              targetBindingIds: orderedSyncBindings.map((x) => x.id),
               completedBindingResults: [...bindingResults],
               remainingBindingIds: orderedSyncBindings.filter((x) => x.id !== b.id && !bindingResults.some((r) => r.bindingId === x.id)).map((x) => x.id),
             },
@@ -2064,11 +2698,16 @@ export async function executeCrSandboxSync({
         if (!dumpRes.ok) {
           return { ok: false, operation: op, profile: resolvedProfile, bindingId: b.id, extensionName: b.extensionName || '', stage: 'dump_files', error: dumpRes.error };
         }
+        if (!dumpRes.inProgress && dumpRes.jobId && dumpRes.jobFile) {
+          settledJobs.push({ jobId: dumpRes.jobId, jobFile: dumpRes.jobFile });
+        }
         if (dumpRes.inProgress) {
           return {
             ok: true,
             operation: op,
             status: 'in_progress',
+            inProgress: true,
+            ...(rc?.chainedFromJobId ? { chainedFromJobId: rc.chainedFromJobId } : {}),
             jobId: dumpRes.jobId,
             profile: resolvedProfile,
             workspaceDir: absWorkspace,
@@ -2080,7 +2719,7 @@ export async function executeCrSandboxSync({
             elapsedSec: dumpRes.elapsedSec,
             stalled: false,
             progress: dumpRes.progress,
-            summary: `Выгрузка 1cv8.exe запущена и продолжается в фоне (jobId=${dumpRes.jobId}, PID=${dumpRes.platformPid || '?'}, прошло ${dumpRes.elapsedSec} с, файлов в XML: ${dumpRes.progress?.filesCount || 0}).`,
+            summary: `Выгрузка 1cv8.exe запущена и продолжается в фоне (jobId=${dumpRes.jobId}, PID=${dumpRes.platformPid || '?'}, прошло ${dumpRes.elapsedSec} с, файлов в XML: ${dumpRes.progress?.filesCount || 0}). XML ещё не готов: до завершения задачи не запускайте apply_dev и повторную выгрузку.`,
             nextAction: `Не перезапускайте sync_workspace — подождите 30–60 с и проверьте прогресс: onec_cr_sandbox_sync({ operation: "job_status", jobId: "${dumpRes.jobId}" }).`,
           };
         }
@@ -2105,10 +2744,11 @@ export async function executeCrSandboxSync({
       stageLabel: 'Фиксация выгруженного снимка в локальном Git',
       outputPath: absWorkspace,
     });
-    return finalizeSyncWorkspace({
+    const rootRepoAddress = cfRepoAddress || readSyncMeta(absWorkspace)?.repoAddress || targetRepoAddress || lastRepoAddress;
+    const finalSync = await finalizeSyncWorkspace({
       opName: op,
       absWorkspace,
-      hasGit,
+      hasGit: existsSync(join(absWorkspace, '.git')),
       baseBranch,
       cleanTaskBranch,
       repoUser: crConn.repoUser || '',
@@ -2120,9 +2760,16 @@ export async function executeCrSandboxSync({
       usedExportEngine,
       exportFallbackReason,
       bindingResults,
-      repoAddress: lastRepoAddress,
-      startedAt,
+      repoAddress: rootRepoAddress,
+      startedAt: effStartedAt,
     });
+    for (const sj of settledJobs) {
+      writeJobRecordAtomic(sj.jobFile, finalSync.ok
+        ? { finalResult: finalSync, status: 'completed', statusSetBy: 'node' }
+        : { status: 'failed', statusSetBy: 'node', error: finalSync.error || 'Фиксация выгрузки не выполнена.' });
+      clearActiveJobPointer(absWorkspace, sj.jobId);
+    }
+    return rc?.chainedFromJobId ? { ...finalSync, chainedFromJobId: rc.chainedFromJobId } : finalSync;
   }
 
   // --- 3. APPLY_DEV ---
@@ -2147,6 +2794,23 @@ export async function executeCrSandboxSync({
     }
 
     const absWorkspace = resolve(workspaceDir);
+    if (!args.skipDiskPreflight) {
+      const minFreeGb = Number.isFinite(Number(args.minFreeGb)) ? Number(args.minFreeGb) : (args.fullImport ? 6 : 2);
+      const diskCheck = checkDiskHeadroom([
+        { label: 'workspace', path: absWorkspace, minFreeGb },
+        { label: 'TEMP', path: tmpdir(), minFreeGb },
+      ]);
+      if (!diskCheck.ok) {
+        return {
+          ok: false,
+          operation: op,
+          profile: resolvedProfile,
+          code: diskCheck.code,
+          diskChecks: diskCheck.checks,
+          error: diskCheck.error,
+        };
+      }
+    }
     onProgress?.({
       stage: 'apply_dev',
       stageLabel: `Заливка изменений в Базу Б (${applyEngine === 'ibcmd' ? 'ibcmd' : '1cv8'})`,
@@ -2242,6 +2906,19 @@ export async function executeCrSandboxSync({
           bindingRelativeFiles: [],
         };
       });
+      const missingCfg = applyGroups.filter((g) => !existsSync(join(g.targetDir, 'Configuration.xml')));
+      if (missingCfg.length > 0) {
+        const where = missingCfg.map((g) => `«${g.targetDir}»${g.binding?.extensionName ? ` (расширение ${g.binding.extensionName})` : ''}`).join(', ');
+        return {
+          ok: false,
+          operation: op,
+          profile: resolvedProfile,
+          stage: 'precheck',
+          missingConfigurationXml: missingCfg.map((g) => g.targetDir),
+          error: `Полная загрузка в Базу Б невозможна: в рабочей папке нет Configuration.xml (${where}) — XML из Хранилища ещё не выгружен или выгрузка не удалась. `
+            + 'Сначала выполните onec_cr_sandbox_sync({ operation: "sync_workspace" }) и дождитесь успешного завершения (если выгрузка идёт в фоне — job_status до результата ok), затем повторите apply_dev с fullImport: true.',
+        };
+      }
     } else {
       const routed = routeWorkspaceFilesByBinding(changedFiles, crConn, absWorkspace);
       applyGroups = routed.groups;
@@ -2276,60 +2953,90 @@ export async function executeCrSandboxSync({
         ONEC_IB_PASSWORD: (effAuth === 'os' || effAuth === 'none') ? '' : devBasePwd,
       };
       const importLogs = [];
-      for (const grp of applyGroups) {
+      const applyLogs = [];
+      const resumeUpdateDbOnly = String(args.resumeFrom || '').trim().toLowerCase() === 'update-db';
+      const runUpdateDb = args.apply !== false || resumeUpdateDbOnly;
+      const buildPsArgs = (grp, operation) => {
         const psArgs = [
           '-NoProfile',
           '-ExecutionPolicy', 'Bypass',
           '-File', REPO_OPS_SCRIPT_PATH,
-          '-Operation', 'load-files',
+          '-Operation', operation,
           '-SkipRepo',
           '-AllowRootConfig',
           '-PlatformExe', platformExe || exeName,
           '-Server', safeSrv,
           '-Ref', safeRef,
-          '-SourceDir', grp.targetDir,
         ];
+        if (operation === 'load-files') psArgs.push('-SourceDir', grp.targetDir);
         if (grp.binding.extensionName) psArgs.push('-Extension', grp.binding.extensionName);
         if (effAuth && effAuth !== 'auto') psArgs.push('-IbAuthMode', effAuth);
         if (safeUser && effAuth !== 'os' && effAuth !== 'none') psArgs.push('-IbUser', safeUser);
-        if (fullImport) psArgs.push('-FullImport');
-        else psArgs.push('-Files', grp.bindingRelativeFiles.join(','));
-        if (args.apply !== false) psArgs.push('-UpdateDb');
+        if (operation === 'load-files') {
+          if (fullImport) psArgs.push('-FullImport');
+          else psArgs.push('-Files', grp.bindingRelativeFiles.join(','));
+        }
+        if (fullImport) psArgs.push('-ClearCache');
         if (args.dryRun) psArgs.push('-DryRun');
-
-        try {
-          const res = await runner('powershell.exe', psArgs, {
-            env,
-            timeout: Math.max(30, Math.min(3600, Number(args.timeoutSec) || 3600)) * 1000,
-            windowsHide: true,
-            maxBuffer: 16 * 1024 * 1024,
-          });
-          const rawOut = String(res?.stdout || res?.stderr || '');
-          throwIfOnecLoadLogHasError(rawOut, '1cv8 DESIGNER');
-          const out = redactSecretsInText(rawOut, 6000).trim();
-          if (out) importLogs.push(grp.binding.extensionName ? `[${grp.binding.extensionName}] ${out}` : out);
-        } catch (err) {
-          const rawErr = redactSecretsInText(String(err?.stderr || err?.stdout || err?.message || err), 4000).trim();
-          const locked = isFileLockErrorText(rawErr);
-          const needsFullImport = !fullImport && ONEC_LOAD_ERROR_RX.test(rawErr);
-          return {
-            ok: false,
-            operation: op,
-            profile: resolvedProfile,
+        return psArgs;
+      };
+      for (const grp of applyGroups) {
+        const extPrefix = grp.binding.extensionName ? `[${grp.binding.extensionName}] ` : '';
+        const steps = [];
+        if (!resumeUpdateDbOnly) steps.push({ stage: 'load-files', kind: fullImport ? 'full' : 'partial', label: 'Загрузка XML в Базу Б (Конфигуратор)', logs: importLogs });
+        if (runUpdateDb) steps.push({ stage: 'update-db', kind: 'full', label: 'Реструктуризация Базы Б (/UpdateDBCfg)', logs: applyLogs });
+        for (const step of steps) {
+          onProgress?.({
+            stage: step.stage === 'update-db' ? 'apply_dev_update_db' : 'apply_dev_load',
+            stageLabel: `${step.label}${grp.binding.extensionName ? `: ${grp.binding.extensionName}` : ''}`,
             bindingId: grp.binding.id,
             extensionName: grp.binding.extensionName || '',
-            devBaseKind: 'server',
-            applyEngine: 'designer',
-            targetLabel: distinctCheck.targetLabel,
-            lockedBySession: locked,
-            ...(needsFullImport ? { needsFullImport: true } : {}),
-            files: changedFiles,
-            error: locked
-              ? `Серверная База Б («${distinctCheck.targetLabel}») заблокирована активным сеансом Конфигуратора/обновления. Закройте Конфигуратор на этой базе и повторите apply_dev. Детали: ${rawErr}`
-              : (needsFullImport
-                ? `Ошибка 1cv8 при загрузке в серверную Базу Б (${distinctCheck.targetLabel}): ${rawErr}\nПодсказка: База Б, похоже, пустая или её конфигурация отстала от ХР. Выполните первичную полную загрузку из XML: onec_cr_sandbox_sync({ operation: "apply_dev", fullImport: true }).`
-                : `Ошибка 1cv8 при загрузке в серверную Базу Б (${distinctCheck.targetLabel}): ${rawErr}`),
-          };
+            outputPath: absWorkspace,
+          });
+          try {
+            const res = await runner('powershell.exe', buildPsArgs(grp, step.stage), {
+              env,
+              timeout: resolveOnecTimeoutMs(step.kind, args.timeoutSec),
+              windowsHide: true,
+              maxBuffer: 16 * 1024 * 1024,
+            });
+            const rawOut = String(res?.stdout || res?.stderr || '');
+            throwIfOnecLoadLogHasError(rawOut, '1cv8 DESIGNER');
+            const out = redactSecretsInText(rawOut, 6000).trim();
+            if (out) step.logs.push(`${extPrefix}${out}`);
+          } catch (err) {
+            const rawErr = redactSecretsInText(String(err?.stderr || err?.stdout || err?.message || err), 4000).trim();
+            const locked = isFileLockErrorText(rawErr);
+            const needsFullImport = step.stage === 'load-files' && !fullImport && ONEC_LOAD_ERROR_RX.test(rawErr);
+            const failure = onecFailureFields(rawErr);
+            const isUpdateDb = step.stage === 'update-db';
+            const stageNote = isUpdateDb
+              ? '\nЗагрузка XML в Базу Б прошла, упала реструктуризация. Повторите только её: onec_cr_sandbox_sync({ operation: "apply_dev", resumeFrom: "update-db"' + (fullImport ? ', fullImport: true' : '') + ' }).'
+              : '';
+            const base = `Ошибка 1cv8 (${isUpdateDb ? '/UpdateDBCfg' : 'загрузка XML'}) в серверной Базе Б (${distinctCheck.targetLabel}): ${rawErr}`;
+            return {
+              ok: false,
+              operation: op,
+              profile: resolvedProfile,
+              bindingId: grp.binding.id,
+              extensionName: grp.binding.extensionName || '',
+              devBaseKind: 'server',
+              applyEngine: 'designer',
+              targetLabel: distinctCheck.targetLabel,
+              stage: step.stage,
+              ...(isUpdateDb ? { resumeFrom: 'update-db' } : {}),
+              lockedBySession: locked,
+              ...(needsFullImport ? { needsFullImport: true } : {}),
+              ...failure,
+              files: changedFiles,
+              importLog: importLogs.join('\n'),
+              error: locked
+                ? `Серверная База Б («${distinctCheck.targetLabel}») заблокирована активным сеансом Конфигуратора/обновления. Закройте Конфигуратор на этой базе и повторите apply_dev. Детали: ${rawErr}`
+                : (needsFullImport
+                  ? `${base}\nПодсказка: База Б, похоже, пустая или её конфигурация отстала от ХР. Выполните первичную полную загрузку из XML: onec_cr_sandbox_sync({ operation: "apply_dev", fullImport: true }).`
+                  : `${base}${failure.hint ? `\nПодсказка: ${failure.hint}` : ''}${stageNote}`),
+            };
+          }
         }
       }
       const elapsedMs = Date.now() - startedAt;
@@ -2343,12 +3050,13 @@ export async function executeCrSandboxSync({
         targetLabel: distinctCheck.targetLabel,
         platformExe: platformExe || exeName,
         fullImport,
+        ...(resumeUpdateDbOnly ? { resumedFrom: 'update-db' } : {}),
         files: changedFiles,
         appliedBindings: applyGroups.map((g) => ({ id: g.binding.id, extensionName: g.binding.extensionName || '' })),
         elapsedMs,
         importLog: importLogs.join('\n'),
-        applyLog: '',
-        summary: `Загрузка в серверную Базу Б (${distinctCheck.targetLabel}, Конфигуратор 1cv8${effAuth === 'os' ? ' · ОС /WA+' : ''}) завершена за ${(elapsedMs / 1000).toFixed(1)} с (${fullImport ? 'полная загрузка' : `${changedFiles.length} файл(ов)`}${applyGroups.length > 1 ? `, привязок: ${applyGroups.length}` : ''}).`,
+        applyLog: applyLogs.join('\n'),
+        summary: `${resumeUpdateDbOnly ? 'Реструктуризация' : 'Загрузка в'} серверн${resumeUpdateDbOnly ? 'ой' : 'ую'} Баз${resumeUpdateDbOnly ? 'ы' : 'у'} Б (${distinctCheck.targetLabel}, Конфигуратор 1cv8${effAuth === 'os' ? ' · ОС /WA+' : ''}) завершена за ${(elapsedMs / 1000).toFixed(1)} с (${resumeUpdateDbOnly ? 'только /UpdateDBCfg' : (fullImport ? 'полная загрузка' : `${changedFiles.length} файл(ов)`)}${applyGroups.length > 1 ? `, привязок: ${applyGroups.length}` : ''}).`,
       };
     }
 
@@ -2368,7 +3076,7 @@ export async function executeCrSandboxSync({
           dbPwd: crConn.devBaseDbPwd,
         });
       } catch (err) {
-        try { rmSync(tmpDataDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        removeTempPathRobust(tmpDataDir);
         return { ok: false, operation: op, profile: resolvedProfile, error: err.message };
       }
       configPath = join(tmpDataDir, 'ibcmd-db.yml');
@@ -2382,16 +3090,27 @@ export async function executeCrSandboxSync({
     const applyLogs = [];
     let retriedPredefinedCount = 0;
     let usedDesignerFallback = false;
+    let usedFileBaseRoute = false;
     const runOpts = {
-      timeout: Math.max(30, Math.min(3600, Number(args.timeoutSec) || 3600)) * 1000,
+      timeout: resolveOnecTimeoutMs(fullImport ? 'full' : 'partial', args.timeoutSec),
       windowsHide: true,
       maxBuffer: 16 * 1024 * 1024,
+    };
+    const applyProgress = { binding: null, step: '', done: [] };
+    const APPLY_STEP_LABELS = {
+      import: 'импорт XML в Базу Б (ibcmd config import)',
+      create_extension: 'создание расширения в Базе Б (ibcmd extension create)',
+      import_retry: 'повторный импорт после ошибки предопределённых (ibcmd)',
+      designer_fallback: 'загрузка через Конфигуратор (1cv8 /LoadConfigFromFiles)',
+      apply: 'обновление структуры БД (ibcmd config apply)',
     };
 
     try {
       for (const grp of applyGroups) {
         const extName = grp.binding.extensionName || '';
-        const { importArgs, applyArgs } = buildIbcmdSandboxImportArgs({
+        applyProgress.binding = grp.binding;
+        applyProgress.step = 'import';
+        const { importArgs, applyArgs, baseFlags } = buildIbcmdSandboxImportArgs({
           devBasePath: isFileBaseB ? distinctCheck.devBasePath : '',
           configPath,
           workspaceDir: grp.targetDir,
@@ -2402,7 +3121,6 @@ export async function executeCrSandboxSync({
           password: devBasePwd,
           fullImport,
           extensionName: extName,
-          threads: args.threads || 3,
         });
 
         let impRes;
@@ -2413,6 +3131,7 @@ export async function executeCrSandboxSync({
           const impErrText = String(impErr?.stderr || impErr?.stdout || impErr?.message || impErr);
           const missingExt = extName && /(?:Расширение.*не найдено|Extension.*not found|не существует)/i.test(impErrText);
           if (missingExt) {
+            applyProgress.step = 'create_extension';
             const createArgs = buildIbcmdExtensionCreateArgs({
               devBasePath: isFileBaseB ? distinctCheck.devBasePath : '',
               configPath,
@@ -2423,6 +3142,7 @@ export async function executeCrSandboxSync({
               password: devBasePwd,
             });
             await runner(ibcmdPath, createArgs, runOpts);
+            applyProgress.step = 'import';
             const fullExtImport = buildIbcmdSandboxImportArgs({
               devBasePath: isFileBaseB ? distinctCheck.devBasePath : '',
               configPath,
@@ -2434,66 +3154,100 @@ export async function executeCrSandboxSync({
               password: devBasePwd,
               fullImport: true,
               extensionName: extName,
-              threads: args.threads || 3,
             });
             impRes = await runner(ibcmdPath, fullExtImport.importArgs, runOpts);
           } else if (fullImport && PREDEFINED_ERR_RE.test(impErrText)) {
             const prefix = extName ? `[${extName}] ` : '';
             importLogs.push(`${prefix}ibcmd: ошибка предопределённых элементов при полном импорте; выполняем 1 повторный запуск ibcmd...`);
             retriedPredefinedCount += 1;
+            applyProgress.step = 'import_retry';
             try {
               impRes = await runner(ibcmdPath, importArgs, runOpts);
               importLogs.push(`${prefix}ibcmd: повторный запуск импорта завершился успешно.`);
             } catch (retryErr) {
               const retryErrText = String(retryErr?.stderr || retryErr?.stdout || retryErr?.message || retryErr);
-              const canFallbackDesigner = PREDEFINED_ERR_RE.test(retryErrText)
-                && Boolean(platformExe && (execRunner || existsSync(platformExe)))
-                && (isFileBaseB || (distinctCheck.devBaseServer && distinctCheck.devBaseRef));
-              if (!canFallbackDesigner) {
-                throw retryErr;
+              let groupViaFile = false;
+              if (!isFileBaseB && !extName && PREDEFINED_ERR_RE.test(retryErrText) && args.viaFileBase !== false && !args.dryRun) {
+                importLogs.push(`${prefix}ibcmd: серверная база отвергает XML; загружаем через временную файловую базу и .cf...`);
+                try {
+                  impRes = await importXmlViaFileBase({
+                    runner,
+                    ibcmdPath,
+                    workspaceDir: grp.targetDir,
+                    workDir: tmpDataDir,
+                    baseFlags,
+                    runOpts: { ...runOpts, timeout: resolveOnecTimeoutMs('full', args.timeoutSec) },
+                    logs: importLogs,
+                    prefix,
+                  });
+                  groupViaFile = true;
+                  usedFileBaseRoute = true;
+                } catch (fbErr) {
+                  const fbText = redactSecretsInText(String(fbErr?.stderr || fbErr?.stdout || fbErr?.message || fbErr), 2000).trim();
+                  importLogs.push(`${prefix}ibcmd: путь через файловую базу не прошёл: ${fbText}`);
+                }
               }
-              importLogs.push(`${prefix}ibcmd: повторная ошибка предопределённых элементов; переключаемся на fallback 1cv8 DESIGNER /LoadConfigFromFiles${args.apply !== false ? ' /UpdateDBCfg' : ''}...`);
-              const cleanAuth = String(crConn.devBaseAuthMode || 'auto').trim().toLowerCase();
-              const dAuth = [];
-              if (cleanAuth === 'os') dAuth.push('/WA+');
-              else if (cleanAuth !== 'none') {
-                if (String(devBaseUser || '').trim()) dAuth.push(`/N${String(devBaseUser).trim()}`);
-                if (String(devBasePwd || '')) dAuth.push(`/P${String(devBasePwd)}`);
+              if (!groupViaFile) {
+                const canFallbackDesigner = PREDEFINED_ERR_RE.test(retryErrText)
+                  && Boolean(platformExe && (execRunner || existsSync(platformExe)))
+                  && (isFileBaseB || (distinctCheck.devBaseServer && distinctCheck.devBaseRef));
+                if (!canFallbackDesigner) {
+                  throw retryErr;
+                }
+                if (!args.allowDesignerFallback && !args.dryRun) {
+                  const confirmFiles = designerFallbackConfirmFiles();
+                  const filesCount = countFilesUpTo(grp.targetDir, confirmFiles);
+                  if (filesCount > confirmFiles) {
+                    const gateErr = new Error(`ibcmd дважды не смог загрузить конфигурацию (неизвестные предопределённые элементы). Загрузка через Конфигуратор для конфигурации больше ${confirmFiles} файлов займёт порядка ${Math.max(1, Math.round(LARGE_CFG_REFERENCE_DESIGNER_MIN * confirmFiles / LARGE_CFG_REFERENCE_FILES))} мин и больше, поэтому она не запущена автоматически. Чтобы запустить, повторите с allowDesignerFallback: true.`);
+                    gateErr.stderr = `${gateErr.message}\n${retryErrText}`;
+                    gateErr.onecCode = 'designer_fallback_needs_confirmation';
+                    throw gateErr;
+                  }
+                }
+                importLogs.push(`${prefix}ibcmd: повторная ошибка предопределённых элементов; переключаемся на fallback 1cv8 DESIGNER /LoadConfigFromFiles${args.apply !== false ? ' /UpdateDBCfg' : ''}...`);
+                const cleanAuth = String(crConn.devBaseAuthMode || 'auto').trim().toLowerCase();
+                const dAuth = [];
+                if (cleanAuth === 'os') dAuth.push('/WA+');
+                else if (cleanAuth !== 'none') {
+                  if (String(devBaseUser || '').trim()) dAuth.push(`/N${String(devBaseUser).trim()}`);
+                  if (String(devBasePwd || '')) dAuth.push(`/P${String(devBasePwd)}`);
+                }
+                const dTarget = isFileBaseB
+                  ? `/F${distinctCheck.devBasePath}`
+                  : `/S${distinctCheck.devBaseServer}\\${distinctCheck.devBaseRef}`;
+                const outLog = join(tmpDataDir, `onec-designer-fallback-${extName || 'main'}.log`);
+                const dArgs = [
+                  'DESIGNER',
+                  dTarget,
+                  ...dAuth,
+                  '/DisableStartupDialogs',
+                  '/DisableStartupMessages',
+                  '/LoadConfigFromFiles',
+                  grp.targetDir,
+                  ...(extName ? ['-Extension', extName] : []),
+                  ...(args.apply !== false ? ['/UpdateDBCfg'] : []),
+                  '/Out',
+                  outLog,
+                ];
+                applyProgress.step = 'designer_fallback';
+                const desRes = await designerRunner(platformExe, dArgs, {
+                  timeout: resolveOnecTimeoutMs('full', args.timeoutSec),
+                  windowsHide: true,
+                  maxBuffer: 16 * 1024 * 1024,
+                });
+                let desLogText = '';
+                try {
+                  if (existsSync(outLog)) desLogText = readFileSync(outLog, 'utf8').trim();
+                } catch {
+                  desLogText = '';
+                }
+                const rawDesOut = [desLogText, String(desRes?.stdout || ''), String(desRes?.stderr || '')].filter(Boolean).join('\n');
+                throwIfOnecLoadLogHasError(rawDesOut, '1cv8 DESIGNER fallback');
+                const desOut = redactSecretsInText(rawDesOut, 6000).trim();
+                importLogs.push(`${prefix}1cv8 DESIGNER fallback завершён успешно${desOut ? `:\n${desOut}` : '.'}`);
+                usedDesignerFallback = true;
+                groupUsedDesignerFallback = true;
               }
-              const dTarget = isFileBaseB
-                ? `/F${distinctCheck.devBasePath}`
-                : `/S${distinctCheck.devBaseServer}\\${distinctCheck.devBaseRef}`;
-              const outLog = join(tmpDataDir, `onec-designer-fallback-${extName || 'main'}.log`);
-              const dArgs = [
-                'DESIGNER',
-                dTarget,
-                ...dAuth,
-                '/DisableStartupDialogs',
-                '/DisableStartupMessages',
-                '/LoadConfigFromFiles',
-                grp.targetDir,
-                ...(extName ? ['-Extension', extName] : []),
-                ...(args.apply !== false ? ['/UpdateDBCfg'] : []),
-                '/Out',
-                outLog,
-              ];
-              const desRes = await designerRunner(platformExe, dArgs, {
-                timeout: Math.max(30, Math.min(3600, Number(args.timeoutSec) || 3600)) * 1000,
-                windowsHide: true,
-                maxBuffer: 16 * 1024 * 1024,
-              });
-              let desLogText = '';
-              try {
-                if (existsSync(outLog)) desLogText = readFileSync(outLog, 'utf8').trim();
-              } catch {
-                desLogText = '';
-              }
-              const rawDesOut = [desLogText, String(desRes?.stdout || ''), String(desRes?.stderr || '')].filter(Boolean).join('\n');
-              throwIfOnecLoadLogHasError(rawDesOut, '1cv8 DESIGNER fallback');
-              const desOut = redactSecretsInText(rawDesOut, 6000).trim();
-              importLogs.push(`${prefix}1cv8 DESIGNER fallback завершён успешно${desOut ? `:\n${desOut}` : '.'}`);
-              usedDesignerFallback = true;
-              groupUsedDesignerFallback = true;
             }
           } else {
             throw impErr;
@@ -2505,12 +3259,22 @@ export async function executeCrSandboxSync({
         if (impOut) importLogs.push(extName ? `[${extName}] ${impOut}` : impOut);
 
         if (args.apply !== false && !groupUsedDesignerFallback) {
-          const appRes = await runner(ibcmdPath, applyArgs, runOpts);
+          applyProgress.step = 'apply';
+          const appRes = await runner(ibcmdPath, applyArgs, {
+            ...runOpts,
+            timeout: resolveOnecTimeoutMs('full', args.timeoutSec),
+          });
           const rawAppOut = String(appRes?.stdout || appRes?.stderr || '');
           throwIfOnecLoadLogHasError(rawAppOut, 'ibcmd');
           const appOut = redactSecretsInText(rawAppOut, 6000).trim();
           if (appOut) applyLogs.push(extName ? `[${extName}] ${appOut}` : appOut);
         }
+        applyProgress.done.push({
+          id: grp.binding.id,
+          extensionName: extName,
+          imported: true,
+          applied: args.apply !== false,
+        });
       }
       const elapsedMs = Date.now() - startedAt;
       return {
@@ -2520,6 +3284,7 @@ export async function executeCrSandboxSync({
         devBaseKind: isFileBaseB ? 'file' : 'server',
         applyEngine: usedDesignerFallback ? 'designer' : 'ibcmd',
         ...(usedDesignerFallback ? { usedDesignerFallback: true, fallbackReason: 'ibcmd_unknown_predefined', platformExe } : {}),
+        ...(usedFileBaseRoute ? { usedFileBaseRoute: true, fallbackReason: 'ibcmd_unknown_predefined' } : {}),
         ...(retriedPredefinedCount > 0 ? { retriedPredefinedCount } : {}),
         devBasePath: isFileBaseB ? distinctCheck.devBasePath : '',
         ...(isFileBaseB ? {} : {
@@ -2538,32 +3303,55 @@ export async function executeCrSandboxSync({
         importLog: importLogs.join('\n'),
         applyLog: applyLogs.join('\n'),
         summary: usedDesignerFallback
-          ? `Загрузка в ${isFileBaseB ? 'файловую' : `серверную (${distinctCheck.targetLabel})`} Базу Б завершена за ${(elapsedMs / 1000).toFixed(1)} с через fallback 1cv8 DESIGNER (/LoadConfigFromFiles${args.apply !== false ? ' /UpdateDBCfg' : ''}) после повторной ошибки ibcmd с предопределёнными элементами.`
-          : `Быстрая загрузка в ${isFileBaseB ? 'файловую' : `серверную (${distinctCheck.targetLabel}, СУБД: ${crConn.devBaseDbAuthMode === 'os' ? 'ОС/Windows' : 'SQL'})`} Базу Б (ibcmd) завершена за ${(elapsedMs / 1000).toFixed(1)} с (${resolvedProfile?.name ? `${resolvedProfile.name}, ` : ''}${fullImport ? 'полный импорт' : `${changedFiles.length} файл(ов) --partial`}${applyGroups.length > 1 ? `, привязок: ${applyGroups.length}` : ''}${retriedPredefinedCount > 0 ? `, повтор ibcmd: ${retriedPredefinedCount}` : ''}).`,
+          ? `Загрузка в ${isFileBaseB ? 'файловую' : `серверную (${distinctCheck.targetLabel})`} Базу Б завершена за ${(elapsedMs / 1000).toFixed(1)} с через fallback 1cv8 DESIGNER (/LoadConfigFromFiles${args.apply !== false ? ' /UpdateDBCfg' : ''}) после повторной ошибки ibcmd с предопределёнными элементами (${resolvedProfile?.name ? `${resolvedProfile.name}, ` : ''}полный импорт${applyGroups.length > 1 ? `, привязок: ${applyGroups.length}` : ''}).`
+          : `Быстрая загрузка в ${isFileBaseB ? 'файловую' : `серверную (${distinctCheck.targetLabel}, СУБД: ${crConn.devBaseDbAuthMode === 'os' ? 'ОС/Windows' : 'SQL'})`} Базу Б (ibcmd) завершена за ${(elapsedMs / 1000).toFixed(1)} с (${resolvedProfile?.name ? `${resolvedProfile.name}, ` : ''}${fullImport ? (usedFileBaseRoute ? 'полный импорт через файловую базу и .cf' : 'полный импорт') : `${changedFiles.length} файл(ов) --partial`}${applyGroups.length > 1 ? `, привязок: ${applyGroups.length}` : ''}${retriedPredefinedCount > 0 ? `, повтор ibcmd: ${retriedPredefinedCount}` : ''}).`,
       };
     } catch (err) {
-      const rawErr = redactSecretsInText(String(err?.stderr || err?.stdout || err?.message || err), 4000).trim();
-      const locked = isFileLockErrorText(rawErr);
-      const needsFullImport = !fullImport && ONEC_LOAD_ERROR_RX.test(rawErr);
+      const info = describeProcessFailure(err, { tail: 2000 });
+      const rawErr = info.text;
+      const locked = isFileLockErrorText(info.haystack);
+      const needsFullImport = !fullImport && ONEC_LOAD_ERROR_RX.test(info.haystack);
+      const needsConfirmation = err?.onecCode === 'designer_fallback_needs_confirmation';
+      const failure = needsConfirmation
+        ? { errorCode: 'designer_fallback_needs_confirmation', retryable: true, hint: 'Повторите apply_dev с allowDesignerFallback: true, если готовы ждать загрузку Конфигуратором; либо восстановите Базу Б с той же конфигурацией, что в XML.' }
+        : onecFailureFields(rawErr, err?.onecCode || '');
+      const failedBinding = applyProgress.binding;
+      const failedExt = failedBinding?.extensionName || '';
+      const whereText = failedBinding
+        ? `Привязка ${failedBinding.id} (${failedExt ? `расширение ${failedExt}` : 'основная конфигурация'}), этап: ${APPLY_STEP_LABELS[applyProgress.step] || applyProgress.step}.`
+        : '';
+      const doneText = applyProgress.done.length > 0
+        ? ` Уже применены в Базе Б: ${applyProgress.done.map((d) => `${d.id}${d.extensionName ? ` (${d.extensionName})` : ''}${d.applied ? '' : ', без обновления БД'}`).join(', ')}.`
+        : (failedBinding ? ' До ошибки ни одна привязка не была применена.' : '');
+      const locationText = whereText ? `\n${whereText}${doneText}` : '';
       return {
         ok: false,
         operation: op,
         profile: resolvedProfile,
         devBaseKind: isFileBaseB ? 'file' : 'server',
-        applyEngine: 'ibcmd',
+        applyEngine: applyProgress.step === 'designer_fallback' ? 'designer' : 'ibcmd',
         targetLabel: distinctCheck.targetLabel,
+        ...(err?.onecStage ? { stage: err.onecStage } : {}),
+        ...(needsConfirmation ? { needsConfirmation: 'designer_fallback' } : {}),
         lockedBySession: locked,
         ...(needsFullImport ? { needsFullImport: true } : {}),
+        ...(failedBinding ? {
+          failedBindingId: failedBinding.id,
+          failedExtensionName: failedExt,
+          failedStage: applyProgress.step,
+          appliedBindings: applyProgress.done,
+        } : {}),
+        ...failure,
         devBasePath: isFileBaseB ? distinctCheck.devBasePath : '',
         files: changedFiles,
         error: locked
-          ? `База Б (песочница «${distinctCheck.targetLabel}») заблокирована активным сеансом 1С. Закройте клиент/Конфигуратор 1С на песочнице и повторите apply_dev. Детали: ${rawErr}`
+          ? `База Б (песочница «${distinctCheck.targetLabel}») заблокирована активным сеансом 1С. Закройте клиент/Конфигуратор 1С на песочнице и повторите apply_dev.${locationText}\nДетали: ${rawErr}`
           : (needsFullImport
-            ? `Ошибка ibcmd при загрузке в Базу Б (${distinctCheck.targetLabel}): ${rawErr}\nПодсказка: База Б, похоже, пустая или её конфигурация отстала от ХР. Выполните первичную полную загрузку из XML: onec_cr_sandbox_sync({ operation: "apply_dev", fullImport: true }).`
-            : `Ошибка ibcmd при загрузке в Базу Б (${distinctCheck.targetLabel}): ${rawErr}`),
+            ? `Ошибка загрузки в Базу Б (${distinctCheck.targetLabel}).${locationText}\n${rawErr}\nПодсказка: База Б, похоже, пустая или её конфигурация отстала от ХР. Выполните первичную полную загрузку из XML: onec_cr_sandbox_sync({ operation: "apply_dev", fullImport: true }).`
+            : `Ошибка загрузки в Базу Б (${distinctCheck.targetLabel}).${locationText}\n${rawErr}${failure.hint ? `\nПодсказка: ${failure.hint}` : ''}`),
       };
     } finally {
-      try { rmSync(tmpDataDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      removeTempPathRobust(tmpDataDir);
     }
   }
 
@@ -2668,7 +3456,7 @@ export async function executeCrSandboxSync({
         }
         const runner = ibcmdRunner || trackedExecFileAsync;
         const runOpts = {
-          timeout: Math.max(30, Math.min(3600, Number(args.timeoutSec) || 3600)) * 1000,
+          timeout: resolveOnecTimeoutMs('full', args.timeoutSec),
           windowsHide: true,
           maxBuffer: 16 * 1024 * 1024,
         };
@@ -2725,7 +3513,7 @@ export async function executeCrSandboxSync({
             : `Ошибка ibcmd при выгрузке XML из Базы Б (${distinctCheck.targetLabel}): ${rawErr}`,
         };
       } finally {
-        try { rmSync(tmpDataDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        removeTempPathRobust(tmpDataDir);
       }
     } else {
       let safeSrv = '';
@@ -2779,7 +3567,7 @@ export async function executeCrSandboxSync({
         try {
           await runner('powershell.exe', psArgs, {
             env,
-            timeout: Math.max(30, Math.min(3600, Number(args.timeoutSec) || 3600)) * 1000,
+            timeout: resolveOnecTimeoutMs('full', args.timeoutSec),
             windowsHide: true,
             maxBuffer: 16 * 1024 * 1024,
           });
@@ -2860,6 +3648,23 @@ export async function executeCrSandboxSync({
 
     const startedAt = Date.now();
     const absWorkspace = resolve(workspaceDir);
+    if (!args.skipDiskPreflight) {
+      const minFreeGb = Number.isFinite(Number(args.minFreeGb)) ? Number(args.minFreeGb) : 2;
+      const diskCheck = checkDiskHeadroom([
+        { label: 'workspace', path: absWorkspace, minFreeGb },
+        { label: 'TEMP', path: tmpdir(), minFreeGb },
+      ]);
+      if (!diskCheck.ok) {
+        return {
+          ok: false,
+          operation: op,
+          profile: resolvedProfile,
+          code: diskCheck.code,
+          diskChecks: diskCheck.checks,
+          error: diskCheck.error,
+        };
+      }
+    }
 
     const repoMatch = checkWorkspaceRepoMatch(absWorkspace);
     if (!repoMatch.ok) {
@@ -3009,7 +3814,7 @@ export async function executeCrSandboxSync({
       };
 
       const updRes = await runCrRepoOperation({
-        args: { ...bOpArgs, operation: 'update', timeoutSec: Math.max(30, Math.min(3600, Number(args.timeoutSec) || 3600)) },
+        args: { ...bOpArgs, operation: 'update', timeoutSec: Math.max(30, Math.min(CR_UPDATE_TIMEOUT_SEC, Number(args.timeoutSec) || CR_UPDATE_TIMEOUT_SEC)) },
         state,
         vault,
         detectedPlatforms,
@@ -3101,7 +3906,7 @@ export async function executeCrSandboxSync({
           }
         }
       } finally {
-        try { rmSync(tmpCheckDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        removeTempPathRobust(tmpCheckDir);
       }
 
       if (historyConflicts.length > 0 || fileConflicts.length > 0) {
@@ -3411,7 +4216,7 @@ export async function executeCrSandboxSync({
           outPath,
         ];
         const runner = ibcmdRunner || trackedExecFileAsync;
-        await runner(ibcmdPath, saveArgs, { timeout: Math.max(30, Math.min(3600, Number(args.timeoutSec) || 3600)) * 1000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+        await runner(ibcmdPath, saveArgs, { timeout: resolveOnecTimeoutMs('full', args.timeoutSec), windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
         const sizeBytes = existsSync(outPath) ? statSync(outPath).size : 0;
         return {
           ok: true,
@@ -3432,10 +4237,10 @@ export async function executeCrSandboxSync({
           profile: resolvedProfile,
           source: sourceTarget,
           extensionName: extName,
-          error: `Ошибка выгрузки из Базы Б (ibcmd): ${redactSecretsInText(String(err?.stderr || err?.stdout || err?.message || err), 600)}`,
+          error: `Ошибка выгрузки из Базы Б (ibcmd):\n${describeProcessFailure(err).text}`,
         };
       } finally {
-        try { rmSync(tmpDataDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        removeTempPathRobust(tmpDataDir);
       }
     }
 
@@ -3464,7 +4269,7 @@ export async function executeCrSandboxSync({
       outLog,
     ];
     try {
-      await runner(platformExe, dArgs, { timeout: Math.max(30, Math.min(3600, Number(args.timeoutSec) || 3600)) * 1000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+      await runner(platformExe, dArgs, { timeout: resolveOnecTimeoutMs('full', args.timeoutSec), windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
       const sizeBytes = existsSync(outPath) ? statSync(outPath).size : 0;
       return {
         ok: true,
@@ -3485,17 +4290,18 @@ export async function executeCrSandboxSync({
         profile: resolvedProfile,
         source: sourceTarget,
         extensionName: extName,
-        error: `Ошибка выгрузки из серверной Базы Б (1cv8): ${redactSecretsInText(String(err?.stderr || err?.stdout || err?.message || err), 600)}`,
+        error: `Ошибка выгрузки из серверной Базы Б (1cv8):\n${describeProcessFailure(err).text}`,
       };
     } finally {
       try { rmSync(outLog, { force: true }); } catch { /* ignore */ }
     }
   }
 
-  // --- 6. PROBE_CR_AUTH (60s + independent Base A DB auth) ---
+  // --- 6. PROBE_CR_AUTH (60s default, configurable up to 300s + independent Base A DB auth) ---
   if (op === 'probe_cr_auth') {
     const resolvedIbcmd = String(args.ibcmdPath || crConn.ibcmdPath || resolvePreferredIbcmd(detectedPlatforms) || '').trim();
     const runner = ibcmdRunner || execRunner || trackedExecFileAsync;
+    const probeTimeoutSec = Math.max(15, Math.min(300, Number(args.probeTimeoutSec || args.timeoutSec) || 60));
     const probeOne = async ({ label, isFile, filePath, dbServer, dbName, dbAuthMode, dbUser, dbPwd, authMode, user, password }) => {
       const t0 = Date.now();
       if (!resolvedIbcmd || (!ibcmdRunner && !execRunner && !existsSync(resolvedIbcmd))) {
@@ -3542,22 +4348,29 @@ export async function executeCrSandboxSync({
           `--data=${tmpData}`,
           ...auth,
         ];
-        await runner(resolvedIbcmd, probeArgs, { timeout: 60_000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 });
+        await runner(resolvedIbcmd, probeArgs, { timeout: probeTimeoutSec * 1000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 });
         return { ok: true, target: label, ms: Date.now() - t0 };
       } catch (err) {
         const msg = redactSecretsInText(String(err?.stderr || err?.stdout || err?.message || err), 350).trim();
-        const isAuthErr = /(?:аутентиф|пользовател|authentication|user|парол)/i.test(msg);
+        const timedOut = Boolean(err?.timedOut || err?.code === 'ETIMEDOUT' || (err?.killed && err?.signal)
+          || /Превышен таймаут/i.test(String(err?.message || '')));
+        const isAuthErr = !timedOut && /(?:аутентиф|пользовател|authentication|user|парол)/i.test(msg);
         return {
           ok: false,
           target: label,
           ms: Date.now() - t0,
-          error: msg,
-          hint: isAuthErr && !String(user || '').trim()
-            ? 'ibcmd не поддерживает /WA+: укажите 1С-логин и пароль для этой базы (или переключите её на Конфигуратор 1cv8).'
-            : '',
+          ...(timedOut ? { timedOut: true } : {}),
+          error: timedOut
+            ? `ibcmd не ответил за ${probeTimeoutSec} с. Это не отказ входа: база не открылась за отведённое время (холодный старт ibcmd или занятая СУБД).`
+            : msg,
+          hint: timedOut
+            ? 'Повторите проверку или увеличьте ожидание: probe_cr_auth с probeTimeoutSec (до 300).'
+            : (isAuthErr && !String(user || '').trim()
+              ? 'ibcmd не поддерживает /WA+: укажите 1С-логин и пароль для этой базы (или переключите её на Конфигуратор 1cv8).'
+              : ''),
         };
       } finally {
-        try { rmSync(tmpData, { recursive: true, force: true }); } catch { /* ignore */ }
+        removeTempPathRobust(tmpData);
       }
     };
 
@@ -4195,7 +5008,7 @@ export async function executeCrSandboxSync({
         const msg = redactSecretsInText(String(err?.stderr || err?.stdout || err?.message || err), 400);
         return { ok: false, target: label, error: msg };
       } finally {
-        try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        removeTempPathRobust(tmpDir);
       }
     };
 
@@ -4259,4 +5072,56 @@ export async function executeCrSandboxSync({
   }
 
   return { ok: false, error: `Необработанная операция: ${op}` };
+}
+
+export const STALE_WORKBENCH_TEMP_RE = /^onec-(?:ibcmd-(?:probe|sandbox|export|pull|save|act)|cr-(?:conflict-check|repo|args|objs|result)|1c-(?:temp-ib|dumpcf|args|build)|dumpcf|designer-fallback|stub-cf|cfe|partial-apply|yaxunit|vanessa)-/i;
+
+export function removeTempPathRobust(targetPath, { deferRetryMs = 3000 } = {}) {
+  const target = String(targetPath || '').trim();
+  if (!target) return false;
+  try {
+    rmSync(target, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 });
+  } catch {
+    // Windows / antivirus may briefly hold a handle right after ibcmd exits; schedule one deferred retry.
+  }
+  if (!existsSync(target)) return true;
+  if (deferRetryMs > 0) {
+    const t = setTimeout(() => {
+      try { rmSync(target, { recursive: true, force: true, maxRetries: 4, retryDelay: 300 }); } catch { /* ignore */ }
+    }, deferRetryMs);
+    if (typeof t?.unref === 'function') t.unref();
+  }
+  return false;
+}
+
+export function cleanupStaleWorkbenchTempEntries({
+  tempRoot = tmpdir(),
+  maxAgeMs = 2 * 60 * 60 * 1000,
+  now = Date.now(),
+} = {}) {
+  const result = { scanned: 0, removed: 0, failed: 0 };
+  if (!tempRoot || !existsSync(tempRoot)) return result;
+  let entries = [];
+  try {
+    entries = readdirSync(tempRoot, { withFileTypes: true });
+  } catch {
+    return result;
+  }
+  const cutoff = Number(now) - Math.max(0, Number(maxAgeMs) || 0);
+  for (const ent of entries) {
+    const name = String(ent?.name || '');
+    if (!STALE_WORKBENCH_TEMP_RE.test(name)) continue;
+    result.scanned += 1;
+    const fullPath = join(tempRoot, name);
+    try {
+      const st = statSync(fullPath);
+      if (st.mtimeMs > cutoff) continue;
+      rmSync(fullPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 });
+      if (existsSync(fullPath)) result.failed += 1;
+      else result.removed += 1;
+    } catch {
+      result.failed += 1;
+    }
+  }
+  return result;
 }

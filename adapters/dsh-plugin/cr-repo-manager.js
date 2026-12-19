@@ -1,16 +1,20 @@
 // Clean-room MIT Configuration Repository (CR Server) operations manager.
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   clearActiveJobPointer,
   evaluateJobProgress,
+  findActiveJobForWorkspace,
+  getBaseAJobKey,
   getJobFilePath,
+  getWrapperStderrLogPath,
   inspectDumpProgress,
   killTrackedProcess,
   readJobRecord,
+  readWrapperStderrTail,
   setActiveJobPointer,
   writeJobRecordAtomic,
 } from './cr-job-tracker.js';
@@ -34,7 +38,8 @@ export function redactSecretsInText(input = '', maxLen = 4000) {
 
 export function execFileTracked(file, args = [], opts = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
-    const { onSpawnPid, signal, ...execOpts } = opts || {};
+    const { onSpawnPid, signal, timeout, ...execOpts } = opts || {};
+    const timeoutMs = Number(timeout) > 0 ? Number(timeout) : 0;
     if (signal?.aborted) {
       const e = new Error('Операция остановлена пользователем.');
       e.code = 'ABORT_ERR';
@@ -43,9 +48,11 @@ export function execFileTracked(file, args = [], opts = {}) {
     }
     let settled = false;
     let onAbort = null;
+    let timer = null;
     const child = execFile(file, args, execOpts, (err, stdout, stderr) => {
       if (settled) return;
       settled = true;
+      if (timer) clearTimeout(timer);
       if (signal && onAbort) {
         try { signal.removeEventListener('abort', onAbort); } catch { /* ignore */ }
       }
@@ -61,9 +68,30 @@ export function execFileTracked(file, args = [], opts = {}) {
     if (child?.pid && typeof onSpawnPid === 'function') {
       try { onSpawnPid(child.pid); } catch { /* ignore */ }
     }
+    // Custom tree-kill timeout instead of execFile timeout (which only terminates powershell.exe and leaves 1cv8 alive).
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (signal && onAbort) {
+          try { signal.removeEventListener('abort', onAbort); } catch { /* ignore */ }
+        }
+        if (child?.pid) {
+          killTrackedProcess(child.pid, /1cv8|ibcmd|powershell|pwsh/i);
+        } else {
+          try { child?.kill?.('SIGTERM'); } catch { /* ignore */ }
+        }
+        const e = new Error(`Превышен таймаут ${Math.round(timeoutMs / 1000)} с: операция 1С не завершилась и была остановлена.`);
+        e.code = 'ETIMEDOUT';
+        e.timedOut = true;
+        e.timeoutSec = Math.round(timeoutMs / 1000);
+        rejectPromise(e);
+      }, timeoutMs);
+    }
     onAbort = () => {
       if (settled) return;
       settled = true;
+      if (timer) clearTimeout(timer);
       if (child?.pid) {
         killTrackedProcess(child.pid, /1cv8|ibcmd|powershell|pwsh/i);
       } else {
@@ -82,6 +110,8 @@ export function execFileTracked(file, args = [], opts = {}) {
 const execFileAsync = execFileTracked;
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const REPO_OPS_SCRIPT_PATH = resolve(__dirname, 'scripts', 'repo-ops.ps1');
+/** Default & cap timeout for updating Base A from CR Server (70 min). */
+export const CR_UPDATE_TIMEOUT_SEC = 4200;
 
 export const ALLOWED_REPO_OPERATIONS = Object.freeze([
   'status',
@@ -735,6 +765,27 @@ export function detectCrFailureInOutput(text = '', { operation = '' } = {}) {
   return '';
 }
 
+/** Actionable hint for 1cv8 sharing/access errors on Base A or XML workspace folder. */
+export function explainCrAccessError(text = '') {
+  const t = String(text || '');
+  if (/(?:разделени[яе]\s+доступа|разделенного\s+доступа|совместного\s+доступа|монопольн|информационная\s+база\s+(?:уже\s+)?(?:заблокирована|используется)|файл\s+базы\s+данных\s+используется)/i.test(t)) {
+    return 'Подсказка: База А сейчас занята другим процессом 1С — обычно это ещё не завершившаяся фоновая выгрузка 1cv8.exe (проверьте onec_cr_sandbox_sync({ operation: "job_status" }) и дождитесь её или остановите через job_cancel) или открытый вручную Конфигуратор/сеанс этой базы. Закройте их и повторите операцию; запускать вторую выгрузку параллельно нельзя.';
+  }
+  if (/(?:отказано\s+в\s+доступе|access\s+(?:is\s+)?denied|нет\s+доступа\s+к\s+(?:файлу|каталогу)|ошибка\s+доступа\s+к\s+файлу)/i.test(t)) {
+    return 'Подсказка: Windows не дала записать/прочитать файлы. Проверьте, что папка XML не открыта в другой программе (проводник, антивирус, другой 1cv8.exe) и у вашей учётной записи есть права на запись в неё; при необходимости выберите другую папку в профиле ХР.';
+  }
+  if (/(?:недостаточно\s+прав|нет\s+прав|insufficient\s+(?:rights|privileges))/i.test(t)) {
+    return 'Подсказка: у пользователя 1С Базы А не хватает прав. Для выгрузки конфигурации в файлы и работы с Хранилищем нужна роль «Администратор» в Базе А и права пользователя в Хранилище; проверьте права или укажите другого пользователя в профиле ХР.';
+  }
+  return '';
+}
+
+function withCrAccessHint(message = '') {
+  const msg = String(message || '');
+  const hint = explainCrAccessError(msg);
+  return hint && !msg.includes(hint) ? `${msg}\n${hint}` : msg;
+}
+
 export function summarizeCrStatusReport(stdout = '', repoAddress = '') {
   const raw = String(stdout || '').trim();
   if (!CR_REPORT_MARKERS_RX.test(raw)) {
@@ -761,6 +812,22 @@ export function summarizeCrStatusReport(stdout = '', repoAddress = '') {
   return `✓ Подключение к Хранилищу подтверждено${addrPart}${countPart}${verPart}.`;
 }
 
+/**
+ * Spawn options for background `repo-ops.ps1` wrapper.
+ * On Windows, `detached: true` sets `DETACHED_PROCESS`, causing Windows PowerShell 5.1
+ * without a console to exit with code 0 before executing a single line of the script.
+ * Using `detached: false` + `windowsHide: true` provides a hidden console; calling `unref()`
+ * lets the background export survive tool return cleanly.
+ */
+export function buildBackgroundWrapperSpawnOptions(env, stderrFd, platform = process.platform) {
+  return {
+    env,
+    detached: platform !== 'win32',
+    windowsHide: true,
+    stdio: ['ignore', 'ignore', stderrFd ?? 'ignore'],
+  };
+}
+
 export async function executeCrRepoOperation(rawOpts = {}) {
   // Support both structured `{ args, state, ... }` and legacy flat OSS `{ operation, ibPath, ... }` calls
   const isFlatLegacy = !rawOpts?.args && typeof rawOpts?.operation === 'string';
@@ -780,6 +847,7 @@ export async function executeCrRepoOperation(rawOpts = {}) {
       sessionCwd: rawOpts.sessionCwd || '',
       signal: rawOpts.signal || null,
       onSpawnPid: rawOpts.onSpawnPid || null,
+      processChecker: rawOpts.processChecker || null,
     }
     : (rawOpts || {});
 
@@ -798,6 +866,7 @@ export async function executeCrRepoOperation(rawOpts = {}) {
     sessionCwd = '',
     signal = null,
     onSpawnPid = null,
+    processChecker = null,
   } = normalizedOpts;
 
   const conn = await resolveCrConnectionContext({ args, state, vault, resolveSecret, sessionCwd });
@@ -880,6 +949,30 @@ export async function executeCrRepoOperation(rawOpts = {}) {
     return { ok: false, error: 'Не найден 1cv8.exe для выполнения операции Хранилища конфигураций.' };
   }
 
+  // Prevent concurrent heavy operations against the same Base A (avoids 1cv8 sharing violations).
+  const baseKey = getBaseAJobKey({ ibFilePath, ibServer, ibRef });
+  if (!args.dryRun && ['update', 'dump-files', 'load-files', 'dump'].includes(guard.op)) {
+    const wsCandidates = [...new Set([safeOutputPath, safeSourceDir, String(profile?.workspaceDir || '')]
+      .map((p) => String(p || '').trim())
+      .filter(Boolean)
+      .map((p) => resolve(p)))];
+    if (baseKey) wsCandidates.push(baseKey);
+    for (const ws of wsCandidates) {
+      const active = findActiveJobForWorkspace(ws, processChecker ? { processChecker } : {});
+      if (active?.alive && active.record) {
+        const rec = active.record;
+        return {
+          ok: false,
+          operation: guard.op,
+          busy: true,
+          activeJobId: rec.jobId || '',
+          error: `Операция «${guard.op}» не запущена: ${ws === baseKey ? `с Базой А (${ibFilePath || `${ibServer}\\${ibRef}`})` : `для папки «${ws}»`} ещё идёт фоновая операция 1С «${rec.operation || 'dump-files'}» (jobId=${rec.jobId || '?'}, PID 1cv8=${rec.platformPid || '?'}), и она держит Базу А. `
+            + `Параллельный запуск дал бы «ошибку разделения доступа». Дождитесь завершения: onec_cr_sandbox_sync({ operation: "job_status", jobId: "${rec.jobId || ''}" }) или остановите её через job_cancel.`,
+        };
+      }
+    }
+  }
+
   const repoAddress = `tcp://${repoHost}:${repoPort}/${repoName}`;
   const psArgs = [
     '-NoProfile',
@@ -931,6 +1024,7 @@ export async function executeCrRepoOperation(rawOpts = {}) {
       outputPath: safeOutputPath || '',
       sourceDir: safeSourceDir || '',
       status: 'starting',
+      ...(baseKey ? { baseKey } : {}),
       initialFilesCount: initSnap.filesCount,
       startedAt: new Date().toISOString(),
     });
@@ -941,18 +1035,32 @@ export async function executeCrRepoOperation(rawOpts = {}) {
         operation: jobMeta.operation || guard.op,
       });
     }
+    if (baseKey) setActiveJobPointer(baseKey, { jobId, jobFile, operation: guard.op });
+    const releaseBase = () => { if (baseKey) clearActiveJobPointer(baseKey, jobId); };
 
     const bgArgs = [...psArgs, '-JobFile', jobFile];
     const spawner = spawnRunner || spawn;
-    const child = spawner('powershell.exe', bgArgs, {
-      env,
-      detached: true,
-      windowsHide: true,
-      stdio: 'ignore',
-    });
+    const stderrLog = getWrapperStderrLogPath(jobFile);
+    let stderrFd = null;
+    try {
+      mkdirSync(dirname(stderrLog), { recursive: true });
+      stderrFd = openSync(stderrLog, 'w');
+    } catch { stderrFd = null; }
+    let child;
+    try {
+      child = spawner('powershell.exe', bgArgs, buildBackgroundWrapperSpawnOptions(env, stderrFd));
+    } finally {
+      if (stderrFd !== null) { try { closeSync(stderrFd); } catch { /* ignore */ } }
+    }
+    if (stderrFd !== null) writeJobRecordAtomic(jobFile, { stderrLog });
+    const withStderr = (msg) => {
+      const tail = stderrFd !== null ? redactSecretsInText(readWrapperStderrTail(stderrLog), 2000) : '';
+      return tail ? `${msg}\nstderr обёртки:\n${tail}` : msg;
+    };
     if (child?.pid && typeof onSpawnPid === 'function') {
       try { onSpawnPid(child.pid); } catch { /* ignore */ }
     }
+    if (child?.pid) writeJobRecordAtomic(jobFile, { wrapperPid: Number(child.pid) });
 
     let earlyExitCode = null;
     let earlySpawnErr = null;
@@ -971,10 +1079,12 @@ export async function executeCrRepoOperation(rawOpts = {}) {
         if (child?.pid) killTrackedProcess(child.pid, /1cv8|ibcmd|powershell|pwsh/i);
         writeJobRecordAtomic(jobFile, {
           status: 'cancelled',
+          statusSetBy: 'node',
           finishedAt: new Date().toISOString(),
           error: 'Операция прервана пользователем',
         });
         if (jobMeta?.workspaceDir) clearActiveJobPointer(jobMeta.workspaceDir, jobId);
+        releaseBase();
         return {
           ok: false,
           cancelled: true,
@@ -987,6 +1097,7 @@ export async function executeCrRepoOperation(rawOpts = {}) {
         };
       }
       if (rec?.status === 'completed') {
+        releaseBase();
         if (jobMeta?.workspaceDir && !jobMeta?.keepActiveUntilFinalized) {
           clearActiveJobPointer(jobMeta.workspaceDir, jobId);
         }
@@ -1000,7 +1111,7 @@ export async function executeCrRepoOperation(rawOpts = {}) {
             jobId,
             jobFile,
             ...(profile?.id ? { profile } : {}),
-            error: `1cv8 сообщил об ошибке, хотя код завершения нулевой: ${bgFailureLine}\n${stdout.trim()}`.trim(),
+            error: withCrAccessHint(`1cv8 сообщил об ошибке, хотя код завершения нулевой: ${bgFailureLine}\n${stdout.trim()}`.trim()),
           };
         }
         return {
@@ -1017,6 +1128,7 @@ export async function executeCrRepoOperation(rawOpts = {}) {
         };
       }
       if (rec?.status === 'failed' || rec?.status === 'cancelled') {
+        releaseBase();
         if (jobMeta?.workspaceDir) {
           clearActiveJobPointer(jobMeta.workspaceDir, jobId);
         }
@@ -1027,16 +1139,34 @@ export async function executeCrRepoOperation(rawOpts = {}) {
           jobId,
           jobFile,
           ...(profile?.id ? { profile } : {}),
-          error: redactSecretsInText(String(rec.error || rec.logTail || 'Операция 1cv8.exe завершилась с ошибкой.'), 4000).trim(),
+          error: withCrAccessHint(redactSecretsInText(String(rec.error || rec.logTail || 'Операция 1cv8.exe завершилась с ошибкой.'), 4000).trim()),
         };
       }
       if (earlySpawnErr) {
+        releaseBase();
         if (jobMeta?.workspaceDir) clearActiveJobPointer(jobMeta.workspaceDir, jobId);
         return { ok: false, operation: guard.op, repoAddress, jobId, error: earlySpawnErr.message || String(earlySpawnErr) };
       }
-      if (earlyExitCode !== null && earlyExitCode !== 0 && (!rec || rec.status === 'starting')) {
-        if (jobMeta?.workspaceDir) clearActiveJobPointer(jobMeta.workspaceDir, jobId);
-        return { ok: false, operation: guard.op, repoAddress, jobId, error: `Процесс powershell/1cv8 завершился до старта выгрузки (код ${earlyExitCode}).` };
+      if (earlyExitCode !== null && (!rec || rec.status === 'starting')) {
+        // Exit code 0 before the wrapper transitions out of `starting` is also a failure
+        // (e.g., PowerShell exited immediately without a console). Re-read once to avoid races.
+        const recAfterExit = readJobRecord(jobFile);
+        if (!recAfterExit || recAfterExit.status === 'starting') {
+          releaseBase();
+          if (jobMeta?.workspaceDir) clearActiveJobPointer(jobMeta.workspaceDir, jobId);
+          writeJobRecordAtomic(jobFile, {
+            status: 'failed',
+            statusSetBy: 'node',
+            finishedAt: new Date().toISOString(),
+            exitCode: earlyExitCode,
+            error: `Процесс powershell завершился (код ${earlyExitCode}), не отметив запуск 1cv8.exe. XML не выгружен.`,
+          });
+          const zeroHint = earlyExitCode === 0
+            ? ' powershell вышел с кодом 0, не выполнив скрипт обёртки: так бывает, если его запустили без консоли.'
+            : '';
+          return { ok: false, operation: guard.op, repoAddress, jobId, jobFile, error: withStderr(`Процесс powershell/1cv8 завершился до старта выгрузки (код ${earlyExitCode}).${zeroHint}`) };
+        }
+        continue;
       }
       if (Date.now() >= deadline) {
         try { child?.unref?.(); } catch { /* ignore */ }
@@ -1066,8 +1196,9 @@ export async function executeCrRepoOperation(rawOpts = {}) {
   }
 
   const HEAVY_CR_OPS = new Set(['update', 'dump-files', 'load-files', 'dump', 'commit']);
-  const defaultTimeout = HEAVY_CR_OPS.has(guard.op) ? 3600 : 600;
-  const timeoutSec = Math.max(30, Math.min(3600, Number(args.timeoutSec) || defaultTimeout));
+  const maxTimeoutSec = guard.op === 'update' ? CR_UPDATE_TIMEOUT_SEC : 14400;
+  const defaultTimeout = guard.op === 'update' ? CR_UPDATE_TIMEOUT_SEC : (HEAVY_CR_OPS.has(guard.op) ? 3600 : 600);
+  const timeoutSec = Math.max(30, Math.min(maxTimeoutSec, Number(args.timeoutSec) || defaultTimeout));
   let spawnedPid = 0;
   const trackSpawnPid = (pid) => {
     const n = Number(pid || 0);
@@ -1094,7 +1225,7 @@ export async function executeCrRepoOperation(rawOpts = {}) {
           operation: guard.op,
           repoAddress,
           ...(profile?.id ? { profile } : {}),
-          error: `${failureLine}\n${[stdout.trim(), stderr.trim()].filter(Boolean).join('\n')}`.trim(),
+          error: withCrAccessHint(`${failureLine}\n${[stdout.trim(), stderr.trim()].filter(Boolean).join('\n')}`.trim()),
         };
       }
     }
@@ -1114,7 +1245,7 @@ export async function executeCrRepoOperation(rawOpts = {}) {
       ...(stderr.trim() ? { stderr: stderr.trim() } : {}),
     };
   } catch (err) {
-    const isTimeout = Boolean(err?.killed || err?.signal === 'SIGTERM');
+    const isTimeout = Boolean(err?.timedOut || err?.code === 'ETIMEDOUT' || err?.killed || err?.signal === 'SIGTERM');
     if (isTimeout) {
       const pidToKill = Number(err?.pid || spawnedPid || 0);
       if (pidToKill > 0) {
@@ -1123,10 +1254,10 @@ export async function executeCrRepoOperation(rawOpts = {}) {
     }
     const rawDetail = redactSecretsInText(String(err?.stderr || err?.stdout || err?.message || err), 4000).trim();
     const timeoutPrefix = isTimeout
-      ? `Таймаут операции "${guard.op}" (${timeoutSec}с): процесс 1cv8/powershell не завершился вовремя и был принудительно остановлен.`
+      ? `Таймаут операции "${guard.op}" (${timeoutSec}с): процесс 1cv8/powershell не завершился вовремя и был принудительно остановлен. Для долгих операций передайте timeoutSec (до ${maxTimeoutSec}).`
       : '';
     const msg = timeoutPrefix
-      ? (rawDetail ? `${timeoutPrefix}\n${rawDetail}` : timeoutPrefix)
+      ? (rawDetail && !/^Превышен таймаут/.test(rawDetail) ? `${timeoutPrefix}\n${rawDetail}` : timeoutPrefix)
       : rawDetail;
     const modifiedUnlockHint = guard.op === 'unlock' && !args.force && /(?:был(?:и|а)?\s+измен[её]н|was\s+modified)/i.test(msg);
     return {
@@ -1137,7 +1268,7 @@ export async function executeCrRepoOperation(rawOpts = {}) {
       ...(modifiedUnlockHint ? { modifiedObjectRequiresForce: true } : {}),
       error: modifiedUnlockHint
         ? `${msg}\nПодсказка: объект был локально изменён в Базе А (например, после prepare_cr_push). Чтобы отменить захват со сбросом локальных изменений в Базе А, повторите unlock с force: true, confirmForce: true.`
-        : msg,
+        : withCrAccessHint(msg),
     };
   }
 }

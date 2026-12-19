@@ -233,12 +233,10 @@ export function buildIbcmdArgsForAction({
   user = '',
   password = '',
   dataDir = '',
-  threads = 3,
 } = {}) {
   const normAction = normalizeBuildAction(action);
   const cleanDb = String(dbPath || '').trim();
   if (!cleanDb || !normAction) return null;
-  const safeThreads = Math.max(1, Math.min(16, Number(threads) || 3));
   const authArgs = [];
   if (String(user || '').trim()) authArgs.push('--user', String(user).trim());
   if (String(password || '')) authArgs.push('--password', String(password));
@@ -256,18 +254,17 @@ export function buildIbcmdArgsForAction({
       `--db-path=${cleanDb}`,
       ...dataArgs,
       ...authArgs,
-      `--threads=${safeThreads}`,
     ]];
   }
   if (normAction === 'compile_cf' && sourcePath) {
     return [
-      ['infobase', 'config', 'import', `--db-path=${cleanDb}`, ...dataArgs, ...authArgs, `--threads=${safeThreads}`, resolve(sourcePath)],
+      ['infobase', 'config', 'import', `--db-path=${cleanDb}`, ...dataArgs, ...authArgs, resolve(sourcePath)],
       ...(outputPath ? [['infobase', 'config', 'save', `--db-path=${cleanDb}`, ...dataArgs, ...authArgs, resolve(outputPath)]] : []),
     ];
   }
   if (normAction === 'compile_cfe' && sourcePath && extensionName) {
     return [
-      ['infobase', 'config', 'import', `--db-path=${cleanDb}`, ...dataArgs, ...authArgs, `--threads=${safeThreads}`, `--extension=${extensionName}`, resolve(sourcePath)],
+      ['infobase', 'config', 'import', `--db-path=${cleanDb}`, ...dataArgs, ...authArgs, `--extension=${extensionName}`, resolve(sourcePath)],
       ...(outputPath ? [['infobase', 'config', 'save', `--db-path=${cleanDb}`, ...dataArgs, ...authArgs, `--extension=${extensionName}`, resolve(outputPath)]] : []),
     ];
   }
@@ -754,9 +751,12 @@ export async function build1cExternalArtifact({
         if (!ibFailed && !missingOrEmptyOutput) {
           const logText = ibcmdLogParts.join('\n').trim();
           const problems = normAction === 'check_config' ? parse1cCheckConfigProblems(logText) : [];
+          const checkErrors = problems.filter((p) => String(p?.severity || '').toLowerCase() === 'error').length;
+          const checkWarnings = problems.filter((p) => String(p?.severity || '').toLowerCase() === 'warning').length;
+          const checkOk = normAction !== 'check_config' || checkErrors === 0;
           return {
-            ok: true,
-            exitCode: 0,
+            ok: checkOk,
+            exitCode: checkOk ? 0 : 1,
             engine: 'ibcmd',
             action,
             outputPath: absOut,
@@ -764,6 +764,8 @@ export async function build1cExternalArtifact({
             usedTempIb: Boolean(tempIbDir),
             log: logText,
             problems,
+            ...(normAction === 'check_config' ? { errorsCount: checkErrors, warningsCount: checkWarnings } : {}),
+            ...(!checkOk ? { error: `Проверка конфигурации (ibcmd) обнаружила ошибок: ${checkErrors}.` } : {}),
           };
         }
 
@@ -851,9 +853,13 @@ export async function build1cExternalArtifact({
 
     const logText = [...(ibcmdFallback ? ibcmdLogParts : []), ...designerLogs].filter(Boolean).join('\n').trim();
     const problems = normAction === 'check_config' ? parse1cCheckConfigProblems(logText) : [];
+    const checkErrors = problems.filter((p) => String(p?.severity || '').toLowerCase() === 'error').length;
+    const checkWarnings = problems.filter((p) => String(p?.severity || '').toLowerCase() === 'warning').length;
     const isCompileOut = normAction === 'compile_epf' || normAction === 'compile_erf' || normAction === 'compile_cf' || normAction === 'compile_cfe';
     const outputSizeBytes = (isCompileOut && absOut && existsSync(absOut)) ? statSync(absOut).size : null;
-    const ok = exitCode === 0 && (!isCompileOut || !absOut || (outputSizeBytes !== null && outputSizeBytes > 0));
+    const ok = exitCode === 0
+      && (!isCompileOut || !absOut || (outputSizeBytes !== null && outputSizeBytes > 0))
+      && (normAction !== 'check_config' || checkErrors === 0);
     return {
       ok,
       exitCode: ok ? 0 : (exitCode || 1),
@@ -865,6 +871,8 @@ export async function build1cExternalArtifact({
       usedTempIb: Boolean(tempIbDir),
       log: logText,
       problems,
+      ...(normAction === 'check_config' ? { errorsCount: checkErrors, warningsCount: checkWarnings } : {}),
+      ...(!ok && normAction === 'check_config' && checkErrors > 0 ? { error: `Проверка конфигурации (1cv8) обнаружила ошибок: ${checkErrors}.` } : {}),
     };
   } finally {
     if (paramFile) await rm(paramFile, { force: true }).catch(() => {});

@@ -266,6 +266,26 @@ window.__ModuleLoader__.load({
       return typeof cand === 'string' && /^https?:/i.test(cand) ? cand : '';
     }
 
+    function apiFetch(url, opts = {}) {
+      return fetch(url, { credentials: 'same-origin', ...opts });
+    }
+
+    async function readJsonSafe(res) {
+      if (res && typeof res.text === 'function') {
+        const raw = await res.text();
+        if (!raw || !raw.trim()) return { ok: Boolean(res.ok), error: res.ok ? '' : `HTTP ${res.status}` };
+        try {
+          return JSON.parse(raw);
+        } catch {
+          return { ok: false, error: raw.trim().slice(0, 300) || `HTTP ${res.status}` };
+        }
+      }
+      if (res && typeof res.json === 'function') {
+        return res.json();
+      }
+      return { ok: false, error: `HTTP ${res?.status || 0}` };
+    }
+
     function translateErr(msg) {
       const s = String(msg || '');
       if (/fetch failed|ECONNREFUSED|ENOTFOUND|network/i.test(s)) {
@@ -611,9 +631,9 @@ window.__ModuleLoader__.load({
         setLoading(true);
         try {
           const url = `${baseUrl()}/open-1c-kit/status${checkUpdates ? '?checkUpdates=1' : ''}`;
-          const res = await fetch(url);
-          const data = await res.json();
-          if (!data.ok) throw new Error(data.error || 'Status check failed');
+          const res = await apiFetch(url);
+          const data = await readJsonSafe(res);
+          if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status || 0}`);
           setStatus(data);
           syncFormFromStatus(data, syncForms);
         } catch (err) {
@@ -630,8 +650,8 @@ window.__ModuleLoader__.load({
       // Restore active CR background job on mount via GET /open-1c-kit/cr/jobs
       useEffect(() => {
         let cancelled = false;
-        fetch(`${baseUrl()}/open-1c-kit/cr/jobs`)
-          .then((r) => (r.ok ? r.json() : null))
+        apiFetch(`${baseUrl()}/open-1c-kit/cr/jobs`)
+          .then((r) => (r.ok ? readJsonSafe(r) : null))
           .then((data) => {
             if (cancelled || !data?.ok || !Array.isArray(data.jobs)) return;
             const active = data.jobs.find((j) => j && j.inProgress);
@@ -678,9 +698,9 @@ window.__ModuleLoader__.load({
           if (cancelled) return;
           if (!force && typeof document !== 'undefined' && document.hidden) return;
           try {
-            const res = await fetch(`${baseUrl()}/open-1c-kit/op-status`);
+            const res = await apiFetch(`${baseUrl()}/open-1c-kit/op-status`);
             if (!res.ok || cancelled) return;
-            const data = await res.json();
+            const data = await readJsonSafe(res);
             if (!cancelled && data?.op) setOpStatus(data.op);
           } catch {
             // ignore transient polling error
@@ -712,9 +732,9 @@ window.__ModuleLoader__.load({
           if (cancelled) return;
           if (!force && typeof document !== 'undefined' && document.hidden) return;
           try {
-            const res = await fetch(`${baseUrl()}/open-1c-kit/cr/jobs`);
+            const res = await apiFetch(`${baseUrl()}/open-1c-kit/cr/jobs`);
             if (!res.ok || cancelled) return;
-            const data = await res.json();
+            const data = await readJsonSafe(res);
             if (cancelled || !data?.ok || !Array.isArray(data.jobs)) return;
             const found = data.jobs.find((j) => j && j.jobId === trackedId)
               || data.jobs.find((j) => j && j.inProgress);
@@ -753,16 +773,16 @@ window.__ModuleLoader__.load({
         const routeKey = path.replace(/^\/open-1c-kit\//, '');
         const opKey = path.split('/').pop();
         try {
-          const res = await fetch(`${baseUrl()}${path}`, {
+          const res = await apiFetch(`${baseUrl()}${path}`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(body),
           });
-          const data = await res.json();
+          const data = await readJsonSafe(res);
           try {
-            const opRes = await fetch(`${baseUrl()}/open-1c-kit/op-status`);
+            const opRes = await apiFetch(`${baseUrl()}/open-1c-kit/op-status`);
             if (opRes.ok) {
-              const opData = await opRes.json();
+              const opData = await readJsonSafe(opRes);
               if (opData?.op) setOpStatus(opData.op);
             }
           } catch {
@@ -833,7 +853,7 @@ window.__ModuleLoader__.load({
       const crLastRuns = crData.lastRuns || {};
       const dynamicRulesCatalog = status?.dynamicRulesCatalog || null;
       const unsafeProt = status?.unsafeActionProtection || null;
-      const pluginVersion = status?.pluginVersion || '0.5.0';
+      const pluginVersion = status?.pluginVersion || '0.5.2';
 
       const mcpInstalled = Boolean(tools['onec-lite']?.ok && tools['onec-bsl-mcp']?.ok);
       const bslInfo = status?.connected?.bslServer || {};
@@ -1028,8 +1048,8 @@ window.__ModuleLoader__.load({
           });
         } else if (kind === 'agent-preview') {
           const wsArg = payload && payload !== '__fallback__' ? `?workspace=${encodeURIComponent(payload)}` : '';
-          void fetch(`${baseUrl()}/open-1c-kit/agent-preview${wsArg}`)
-            .then((r) => r.json())
+          void apiFetch(`${baseUrl()}/open-1c-kit/agent-preview${wsArg}`)
+            .then((r) => readJsonSafe(r))
             .then((d) => setAgentPreview(d))
             .catch(() => setAgentPreview(null));
         }
@@ -1868,8 +1888,8 @@ window.__ModuleLoader__.load({
                   disabled: loading,
                   onClick: async () => {
                     try {
-                      const res = await fetch(`${baseUrl()}/open-1c-kit/preset/export`);
-                      const data = await res.json();
+                      const res = await apiFetch(`${baseUrl()}/open-1c-kit/preset/export`);
+                      const data = await readJsonSafe(res);
                       if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
                       setPresetText(JSON.stringify(data.preset, null, 2));
                       showNotice('Пресет команды выгружен');
@@ -3168,9 +3188,9 @@ window.__ModuleLoader__.load({
       const loadChipStatus = useCallback(async (force = false) => {
         if (!force && typeof document !== 'undefined' && document.hidden) return;
         try {
-          const r = await fetch(`${baseUrl()}/open-1c-kit/status`);
+          const r = await apiFetch(`${baseUrl()}/open-1c-kit/status`);
           if (!r.ok) return;
-          const d = await r.json();
+          const d = await readJsonSafe(r);
           if (d?.ok) {
             setInfo(d);
             if (d.guards) setGuards(d.guards);
@@ -3231,7 +3251,7 @@ window.__ModuleLoader__.load({
         const next = { ...guards, [key]: !guards[key] };
         setGuards(next);
         try {
-          await fetch(`${baseUrl()}/open-1c-kit/guards/save`, {
+          await apiFetch(`${baseUrl()}/open-1c-kit/guards/save`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ guards: next }),
@@ -3244,12 +3264,12 @@ window.__ModuleLoader__.load({
         setBusy(true);
         try {
           const overrideVal = mode === 'auto' ? null : mode;
-          const res = await fetch(`${baseUrl()}/open-1c-kit/scope`, {
+          const res = await apiFetch(`${baseUrl()}/open-1c-kit/scope`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ sessionId: effectiveSid, sessionOverride: overrideVal }),
           });
-          const data = await res.json();
+          const data = await readJsonSafe(res);
           if (data?.ok && data.scope) {
             setInfo((prev) => (prev ? { ...prev, scope: data.scope } : prev));
             notifyStateChanged();
@@ -3263,7 +3283,7 @@ window.__ModuleLoader__.load({
         setOpen(false);
         flashMsg(`⏳ ${label}…`);
         try {
-          const res = await fetch(`${baseUrl()}/open-1c-kit/cr/op`, {
+          const res = await apiFetch(`${baseUrl()}/open-1c-kit/cr/op`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -3272,7 +3292,7 @@ window.__ModuleLoader__.load({
               ...(CR_BG_OPS.has(op) ? { background: true } : { syncWaitSec: 5 }),
             }),
           });
-          const data = await res.json();
+          const data = await readJsonSafe(res);
           flashMsg(data?.summary || (data?.ok ? `✓ ${label}` : (data?.error || 'Ошибка CR')));
           notifyStateChanged();
         } catch (err) {
@@ -3284,12 +3304,12 @@ window.__ModuleLoader__.load({
         setOpen(false);
         if (profileId === activeCrId) return;
         try {
-          const res = await fetch(`${baseUrl()}/open-1c-kit/cr/profile`, {
+          const res = await apiFetch(`${baseUrl()}/open-1c-kit/cr/profile`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ action: 'switch', profileId }),
           });
-          const data = await res.json();
+          const data = await readJsonSafe(res);
           if (data?.ok) {
             if (data.cr) setInfo((prev) => (prev ? { ...prev, cr: data.cr } : prev));
             notifyStateChanged();

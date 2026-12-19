@@ -1,4 +1,4 @@
-// Host half for @open-1c-ai/dsh-kit-manager v0.5.1 (zero external npm deps).
+// Host half for @open-1c-ai/dsh-kit-manager v0.5.2 (zero external npm deps).
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -58,11 +58,13 @@ import {
   validateCleanHttpUrl,
   validateEnvVarName,
 } from './kit-state.js';
-import { findActiveJobForWorkspace, killTrackedProcess } from './cr-job-tracker.js';
+import { findActiveJobForWorkspace, killTrackedProcess, resolveDetachedJobOutcome } from './cr-job-tracker.js';
 import { executeCrRepoOperation, validateCrRepoOperation } from './cr-repo-manager.js';
-import { executeCrSandboxSync } from './cr-sandbox-sync.js';
+import { cleanupStaleWorkbenchTempEntries, executeCrSandboxSync } from './cr-sandbox-sync.js';
 import { readOfficeOrPdfDocument } from './document-reader.js';
-import { EvidenceLedger, writeEvidenceReceiptHtml } from './evidence-receipt.js';
+import { EvidenceLedger, evaluateToolEvidence, writeEvidenceReceiptHtml } from './evidence-receipt.js';
+import { startNativeDshJob } from './native-job.js';
+import { JobStatusThrottle } from './sandbox-hardening.js';
 import {
   DEFAULT_GUARDS_CONFIG,
   check1cXmlSourceIntegrity as checkXmlUuidsFallback,
@@ -90,7 +92,7 @@ const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_KIT_ROOT = resolve(__dirname, '..', '..');
 
-export const PLUGIN_VERSION = '0.5.1';
+export const PLUGIN_VERSION = '0.5.2';
 export const name = '@open-1c-ai/dsh-kit-manager';
 export const inject = ['webServer'];
 
@@ -526,12 +528,88 @@ function findForbiddenSecretKey(obj, pathPrefix = '') {
   return '';
 }
 
+/**
+ * Deeply converts any tool return value into a strictly lossless JSON-compatible value
+ * (strips `undefined`/function/symbol object properties, normalizes `NaN`/`Infinity` -> `null`,
+ * `BigInt` -> string, `Date` -> ISO string, `Map`/`Set` -> plain object/array) so DSH 0.3
+ * `assertLosslessJsonValue` never rejects a tool result.
+ */
+export function toLosslessJsonValue(value, seen = new WeakSet()) {
+  if (value === null || value === undefined) return null;
+  const t = typeof value;
+  if (t === 'boolean' || t === 'string') return value;
+  if (t === 'number') return Number.isFinite(value) ? value : null;
+  if (t === 'bigint') return String(value);
+  if (t !== 'object') return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  if (value instanceof Error) return { name: value.name, message: value.message };
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => toLosslessJsonValue(item, seen));
+    }
+    if (value instanceof Set) {
+      return [...value].map((item) => toLosslessJsonValue(item, seen));
+    }
+    if (value instanceof Map) {
+      const mapped = {};
+      for (const [k, v] of value.entries()) {
+        if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+        mapped[String(k)] = toLosslessJsonValue(v, seen);
+      }
+      return mapped;
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+      out[k] = toLosslessJsonValue(v, seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 function sendJson(res, status, payload) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
   });
   res.end(JSON.stringify(payload));
+}
+
+/**
+ * Fail-closed HTTP admission check compatible with both DSH 0.3 (`auth: 'required'` + `peer`)
+ * and DSH 0.2 (`ctx.get('connection').admit(req)`).
+ */
+export async function admitHttpRequest(ctx, req, res, peer) {
+  if (peer) return true;
+  let connSvc = null;
+  try {
+    if (typeof ctx?.get === 'function') connSvc = ctx.get('connection');
+  } catch {
+    connSvc = null;
+  }
+  if (connSvc && typeof connSvc.admit === 'function') {
+    try {
+      const allowed = await connSvc.admit(req);
+      if (!allowed) {
+        sendJson(res, 403, { ok: false, error: 'Forbidden' });
+        return false;
+      }
+      return true;
+    } catch {
+      sendJson(res, 403, { ok: false, error: 'Forbidden' });
+      return false;
+    }
+  }
+  const remoteAddr = String(req?.socket?.remoteAddress || '').trim();
+  if (remoteAddr && !/^(?:127\.0\.0\.1|::1|::ffff:127\.0\.0\.1|localhost)$/i.test(remoteAddr)) {
+    sendJson(res, 403, { ok: false, error: 'Forbidden: non-loopback client' });
+    return false;
+  }
+  return true;
 }
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -786,6 +864,7 @@ export function createKitManagerHandlers(options = {}) {
 
   // P1.3 Native DSH ctx.jobs + CR Background Jobs Manager
   const crBgJobs = new Map();
+  const jobStatusThrottle = new JobStatusThrottle();
 
   function serializeBgJob(job) {
     if (!job) return null;
@@ -837,18 +916,87 @@ export function createKitManagerHandlers(options = {}) {
       const agentsSvc = typeof ctxRef.get === 'function' ? ctxRef.get('agents') : ctxRef.agents;
       const agent = typeof agentsSvc?.get === 'function' ? agentsSvc.get(sid) : null;
       if (!agent) return false;
+      const userMessage = {
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text: msg }],
+        source: { kind: 'user' },
+      };
       if (agent.status === 'idle' && typeof agent.followup === 'function') {
-        await agent.followup(msg);
+        await agent.followup(userMessage);
         return true;
       }
       if (typeof agent.inject === 'function') {
-        await agent.inject(msg);
+        await agent.inject(userMessage);
         return true;
       }
     } catch {
       // non-fatal wakeup failure
     }
     return false;
+  }
+
+  function stopDetachedJobPoller(job) {
+    if (job?._detachedPollTimer) {
+      clearInterval(job._detachedPollTimer);
+      job._detachedPollTimer = null;
+    }
+  }
+
+  function startDetachedJobPoller(job) {
+    if (!job || !job.detachedJobId || job._detachedPollTimer || !job.inProgress) return;
+    let tickBusy = false;
+    const timer = setInterval(async () => {
+      if (tickBusy || !job.inProgress || !job.detachedJobId) {
+        if (!job.inProgress) stopDetachedJobPoller(job);
+        return;
+      }
+      tickBusy = true;
+      try {
+        const { ui, effStandsPath } = await resolveInstallPaths();
+        const standsReg = await readStandsRegistry(effStandsPath);
+        const platforms = await detectInstalledPlatforms(programRoots);
+        const detRes = await executeCrSandboxSync({
+          args: { operation: 'job_status', jobId: job.detachedJobId, profileId: job.profileId, workspaceDir: job.workspaceDir },
+          state: buildCrRuntimeState(ui, standsReg),
+          detectedPlatforms: platforms,
+        });
+        const outcome = resolveDetachedJobOutcome({
+          res: detRes,
+          prevMisses: Number(job._detachedMisses || 0),
+        });
+        job._detachedMisses = outcome.misses;
+        if (detRes?.progress?.filesCount !== undefined) {
+          job.lastLog = `Файлов: ${detRes.progress.filesCount}, прошло ${detRes.elapsedSec || 0} с`;
+        }
+        if (outcome.action === 'finish') {
+          stopDetachedJobPoller(job);
+          await settleCrBgJob(job, {
+            ok: Boolean(outcome.ok),
+            result: detRes || { ok: false, error: outcome.error },
+            error: outcome.error || detRes?.error || '',
+          });
+        }
+      } catch (err) {
+        const outcome = resolveDetachedJobOutcome({
+          err,
+          prevMisses: Number(job._detachedMisses || 0),
+        });
+        job._detachedMisses = outcome.misses;
+        if (outcome.action === 'finish') {
+          stopDetachedJobPoller(job);
+          await settleCrBgJob(job, {
+            ok: false,
+            result: { ok: false, error: outcome.error },
+            error: outcome.error,
+          });
+        }
+      } finally {
+        tickBusy = false;
+      }
+    }, 3000);
+    if (typeof timer.unref === 'function') timer.unref();
+    job._detachedPollTimer = timer;
   }
 
   function notifyJobWaiters(job) {
@@ -861,6 +1009,8 @@ export function createKitManagerHandlers(options = {}) {
 
   async function settleCrBgJob(job, { ok, result = null, error = '', cancelled = false } = {}) {
     if (!job || !job.inProgress) return;
+    stopDetachedJobPoller(job);
+    jobStatusThrottle.clear(job.jobId);
     job.inProgress = false;
     job.status = cancelled ? 'cancelled' : (ok ? 'completed' : 'failed');
     job.finishedAt = new Date().toISOString();
@@ -882,11 +1032,8 @@ export function createKitManagerHandlers(options = {}) {
       // ignore persistence error
     }
 
-    if (ok && !cancelled) {
-      try { job._resolveDshJob?.(result); } catch { /* ignore */ }
-    } else {
-      try { job._rejectDshJob?.(new Error(job.error || `CR job ${job.operation} failed`)); } catch { /* ignore */ }
-    }
+    // Never reject native DSH job `done` promise: resolve through startNativeDshJob adapter
+    try { job._resolveDshJob?.(result); } catch { /* ignore */ }
     notifyJobWaiters(job);
 
     if (job.wentBackground && job.sessionId && !job.dshJobId) {
@@ -903,6 +1050,7 @@ export function createKitManagerHandlers(options = {}) {
     if (!job) {
       return { ok: false, error: `Фоновая задача CR «${id}» не найдена.` };
     }
+    stopDetachedJobPoller(job);
     try { job.abortController?.abort(); } catch { /* ignore */ }
     for (const pid of [...(job.childPids || [])]) {
       killProcessTree(pid);
@@ -930,31 +1078,31 @@ export function createKitManagerHandlers(options = {}) {
     return { ok: true, cancelled: true, jobId: id, job: serializeBgJob(job) };
   }
 
-  function registerDshNativeJob(job, sessionId, toolCallId) {
+  function registerDshNativeJob(job, sessionId, toolCallId, rootCallId = '') {
     if (!ctxRef) return;
     const jobsSvc = typeof ctxRef.get === 'function' ? ctxRef.get('jobs') : ctxRef.jobs;
     if (typeof jobsSvc?.start !== 'function') return;
+    const label = `1C CR: ${job.operation}${job.profileId ? ` (${job.profileId})` : ''}`;
     try {
-      const handle = jobsSvc.start({
+      const { id } = startNativeDshJob(jobsSvc, {
         kind: 'onec-cr',
-        label: `1C CR: ${job.operation}${job.profileId ? ` (${job.profileId})` : ''}`,
+        label,
         owner: sessionId || undefined,
-        toolCall: toolCallId || undefined,
-        run: (dshJob) => new Promise((resolveJob, rejectJob) => {
-          job._resolveDshJob = resolveJob;
-          job._rejectDshJob = rejectJob;
-          if (dshJob?.signal) {
-            const onDshAbort = () => { void cancelCrBgJob(job.jobId); };
-            if (dshJob.signal.aborted) onDshAbort();
-            else dshJob.signal.addEventListener('abort', onDshAbort, { once: true });
-          }
-          if (!job.inProgress) {
-            if (job.status === 'completed') resolveJob(job.result);
-            else rejectJob(new Error(job.error || 'CR job failed'));
-          }
+        toolCallId: toolCallId || '',
+        rootCallId: rootCallId || toolCallId || '',
+        cancel: () => { void cancelCrBgJob(job.jobId); },
+        work: () => new Promise((resolveText) => {
+          const finish = () => {
+            const text = job.status === 'completed'
+              ? (job.lastLog || job.result?.summary || `Операция «${job.operation}» завершена успешно (jobId=${job.jobId}).`)
+              : `Ошибка: ${job.error || job.lastLog || `CR job ${job.operation} ${job.status}`} (jobId=${job.jobId})`;
+            resolveText(text);
+          };
+          job._resolveDshJob = finish;
+          if (!job.inProgress) finish();
         }),
       });
-      if (handle?.id) job.dshJobId = String(handle.id);
+      if (id) job.dshJobId = String(id);
     } catch {
       // DSH runtime may not expose jobs service
     }
@@ -998,6 +1146,19 @@ export function createKitManagerHandlers(options = {}) {
       const waitSec = Math.max(0, Math.min(30, Number(args.waitSec || 0)));
       if (targetId && crBgJobs.has(targetId)) {
         const job = crBgJobs.get(targetId);
+        if (waitSec === 0 && job.inProgress && job.dshJobId) {
+          const thr = jobStatusThrottle.check(targetId, { hasNativePush: true, isTerminal: false });
+          if (thr.throttled) {
+            return {
+              ok: true,
+              throttled: true,
+              retryAfterSec: thr.retryAfterSec,
+              ...serializeBgJob(job),
+              summary: thr.message,
+              crLastRuns,
+            };
+          }
+        }
         const deadline = Date.now() + waitSec * 1000;
         const initialStage = job.stage;
         while (job.inProgress) {
@@ -1009,14 +1170,33 @@ export function createKitManagerHandlers(options = {}) {
                 detectedPlatforms: platforms,
                 sessionCwd,
               });
+              const outcome = resolveDetachedJobOutcome({
+                res: detRes,
+                prevMisses: Number(job._detachedMisses || 0),
+              });
+              job._detachedMisses = outcome.misses;
               if (detRes?.progress?.filesCount !== undefined) {
                 job.lastLog = `Файлов: ${detRes.progress.filesCount}, прошло ${detRes.elapsedSec || 0} с`;
               }
-              if (detRes && !detRes.inProgress) {
-                await settleCrBgJob(job, { ok: Boolean(detRes.ok), result: detRes, error: detRes.error || '' });
+              if (outcome.action === 'finish') {
+                await settleCrBgJob(job, {
+                  ok: Boolean(outcome.ok),
+                  result: detRes || { ok: false, error: outcome.error },
+                  error: outcome.error || detRes?.error || '',
+                });
                 break;
               }
-            } catch { /* ignore */ }
+            } catch (err) {
+              const outcome = resolveDetachedJobOutcome({
+                err,
+                prevMisses: Number(job._detachedMisses || 0),
+              });
+              job._detachedMisses = outcome.misses;
+              if (outcome.action === 'finish') {
+                await settleCrBgJob(job, { ok: false, result: { ok: false, error: outcome.error }, error: outcome.error });
+                break;
+              }
+            }
           }
           const remaining = deadline - Date.now();
           if (remaining <= 0 || signal?.aborted) break;
@@ -1097,6 +1277,17 @@ export function createKitManagerHandlers(options = {}) {
           onSpawnPid,
         });
         if (!syncRes?.ok || syncRes?.inProgress) {
+          if (syncRes?.inProgress) {
+            return {
+              ...syncRes,
+              ok: true,
+              inProgress: true,
+              applyDevPending: true,
+              operation: 'sync_and_apply',
+              syncResult: syncRes,
+              summary: `${syncRes.summary || 'Выгрузка sync_workspace продолжается в фоне.'} Шаг apply_dev ещё НЕ выполнен — дождитесь завершения выгрузки (job_status), затем вызовите apply_dev.`,
+            };
+          }
           return { ...syncRes, operation: 'sync_and_apply', syncResult: syncRes };
         }
         onProgress({ stage: 'apply_dev', stageLabel: 'Шаг 2/2: Заливка в Базу Б (apply_dev)' });
@@ -1180,7 +1371,8 @@ export function createKitManagerHandlers(options = {}) {
       childPids: new Set(),
       _waiters: [],
       _resolveDshJob: null,
-      _rejectDshJob: null,
+      _detachedMisses: 0,
+      _detachedPollTimer: null,
     };
     crBgJobs.set(jobId, job);
 
@@ -1190,6 +1382,7 @@ export function createKitManagerHandlers(options = {}) {
         if (res?.inProgress && res?.jobId) {
           job.detachedJobId = String(res.jobId);
           job.lastLog = res.summary || `Фоновый процесс 1С (detached ${res.jobId})`;
+          startDetachedJobPoller(job);
           return res;
         }
         await settleCrBgJob(job, {
@@ -1239,14 +1432,15 @@ export function createKitManagerHandlers(options = {}) {
     return {
       ok: true,
       inProgress: true,
+      ...(syncResult?.applyDevPending ? { applyDevPending: true } : {}),
       jobId: job.jobId,
       operation: job.operation,
       profileId: job.profileId,
       stage: job.stage,
       stageLabel: job.stageLabel,
       lastLog: job.lastLog,
-      detachedJobId: job.detachedJobId || undefined,
-      dshJobId: job.dshJobId || undefined,
+      ...(job.detachedJobId ? { detachedJobId: job.detachedJobId } : {}),
+      ...(job.dshJobId ? { dshJobId: job.dshJobId } : {}),
       crLastRuns: normalizeCrState(latestUi.cr || {}).lastRuns,
     };
   }
@@ -2935,10 +3129,22 @@ export function apply(ctx, config = {}) {
       ctx.webServer.register({
         kind: 'exact',
         path,
-        handler,
+        auth: 'required',
+        handler: async (req, res, peer) => {
+          if (!(await admitHttpRequest(ctx, req, res, peer))) return;
+          return handler(req, res, peer);
+        },
       }),
     );
   }
+
+  // Periodic cleanup of stale 1C temp directories (onec-ibcmd-*, onec-cr-*, etc.)
+  try { cleanupStaleWorkbenchTempEntries(); } catch { /* ignore */ }
+  const tempCleanTimer = setInterval(() => {
+    try { cleanupStaleWorkbenchTempEntries(); } catch { /* ignore */ }
+  }, 60 * 60 * 1000);
+  if (tempCleanTimer.unref) tempCleanTimer.unref();
+  ctx.effect(() => () => clearInterval(tempCleanTimer));
 
   let cachedUi = {
     guards: { ...DEFAULT_GUARDS_CONFIG },
@@ -3566,8 +3772,14 @@ export function apply(ctx, config = {}) {
       if (!tCtx?.tools?.register) return;
 
       const regTool = (spec) => {
+        const wrappedSpec = typeof spec?.execute === 'function'
+          ? {
+              ...spec,
+              execute: async (args, execCtx) => toLosslessJsonValue(await spec.execute(args, execCtx)),
+            }
+          : spec;
         try {
-          const d = tCtx.tools.register(spec);
+          const d = tCtx.tools.register(wrappedSpec);
           if (typeof d === 'function') return d;
         } catch {
           // ignore duplicate/unsupported tool registration
@@ -3725,12 +3937,11 @@ export function apply(ctx, config = {}) {
             }
 
             const finalRes = attachBslCheckMeta(rawRes);
-            if (!finalRes.skipped && !finalRes.blocked) {
-              routes._ledger.recordCheck(sid, {
-                tool: 'onec_check_bsl',
-                ok: Boolean(finalRes.ok),
-                summary: `BSL (${finalRes.checkLevel}): errors=${finalRes.errorsCount ?? 0}, warnings=${finalRes.warningsCount ?? 0}`,
-              });
+            const ev = evaluateToolEvidence('onec_check_bsl', args || {}, finalRes, {
+              sessionCwd: String(execCtx?.cwd || execCtx?.agent?.cwd || getPathResolveState().workspaceRoot || ''),
+            });
+            if (ev) {
+              routes._ledger.recordCheck(sid, ev);
             }
             return finalRes;
           },
@@ -3750,11 +3961,12 @@ export function apply(ctx, config = {}) {
             const res = existsSync(join(rp.path, 'Configuration.xml'))
               ? check1cXmlSourceIntegrity(rp.path)
               : checkXmlUuidsFallback(rp.path);
-            routes._ledger.recordCheck(sid, {
-              tool: 'onec_check_xml_integrity',
-              ok: Boolean(res.ok),
-              summary: `XML integrity: errors=${res.errorCount ?? 0}, warnings=${res.warningCount ?? 0}`,
+            const ev = evaluateToolEvidence('onec_check_xml_integrity', { ...(args || {}), sourceDir: rp.path }, res, {
+              sessionCwd: rp.path,
             });
+            if (ev) {
+              routes._ledger.recordCheck(sid, ev);
+            }
             return res;
           },
         },
@@ -3824,11 +4036,12 @@ export function apply(ctx, config = {}) {
                 getSessionToggles: () => routes._getSessionToggles(),
               }));
               if (!bslPreCheck.skipped && !bslPreCheck.blocked && Number(bslPreCheck.errorsCount || 0) > 0) {
-                routes._ledger.recordCheck(sid, {
-                  tool: 'onec_build_artifact:pre_bsl',
-                  ok: false,
-                  summary: `Pre-build BSL check failed: ${bslPreCheck.errorsCount} errors`,
+                const preEv = evaluateToolEvidence('onec_check_bsl', { path: resolvedSource }, bslPreCheck, {
+                  sessionCwd: String(execCtx?.cwd || execCtx?.agent?.cwd || getPathResolveState().workspaceRoot || ''),
                 });
+                routes._ledger.recordCheck(sid, preEv
+                  ? { ...preEv, tool: 'onec_build_artifact:pre_bsl', ok: false }
+                  : { tool: 'onec_build_artifact:pre_bsl', ok: false, summary: `Pre-build BSL check failed: ${bslPreCheck.errorsCount} errors` });
                 return {
                   ok: false,
                   blockedByBslCheck: true,
@@ -3868,11 +4081,15 @@ export function apply(ctx, config = {}) {
               engine: args?.engine || 'auto',
               threads: args?.threads || 3,
             });
-            routes._ledger.recordCheck(sid, {
-              tool: 'onec_build_artifact',
-              ok: Boolean(buildRes?.ok),
-              summary: `${action} (${buildRes?.engine || 'platform'}): ${buildRes?.ok ? 'OK' : 'FAILED'}`,
-            });
+            const buildEv = evaluateToolEvidence(
+              'onec_build_artifact',
+              { ...(args || {}), sourcePath: resolvedSource, outputPath: resolvedOutput },
+              buildRes,
+              { sessionCwd: String(execCtx?.cwd || execCtx?.agent?.cwd || getPathResolveState().workspaceRoot || '') },
+            );
+            if (buildEv) {
+              routes._ledger.recordCheck(sid, buildEv);
+            }
             return {
               ...buildRes,
               ...(bslPreCheck ? { bslCheck: bslPreCheck } : {}),

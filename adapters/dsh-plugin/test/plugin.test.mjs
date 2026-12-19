@@ -68,11 +68,12 @@ function makeReq(method, url, bodyObj = null) {
 test('package.json and cordis.patch.yml are valid', async () => {
   const pkg = JSON.parse(await readFile(join(PLUGIN_DIR, 'package.json'), 'utf8'));
   assert.equal(pkg.name, '@open-1c-ai/dsh-kit-manager');
-  assert.equal(pkg.version, '0.5.1');
-  assert.equal(PLUGIN_VERSION, '0.5.1');
+  assert.equal(pkg.version, PLUGIN_VERSION);
   assert.ok(pkg.files.includes('kit-state.js'));
   assert.ok(pkg.files.includes('cr-sandbox-sync.js'));
   assert.ok(pkg.files.includes('llm-stream-options.js'));
+  assert.ok(pkg.files.includes('native-job.js'));
+  assert.ok(pkg.files.includes('sandbox-hardening.js'));
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
   const patch = await readFile(join(PLUGIN_DIR, 'cordis.patch.yml'), 'utf8');
   assert.match(patch, /@open-1c-ai\/dsh-kit-manager/);
@@ -902,7 +903,7 @@ test('v0.5 sessionToggles reboot lifecycle, scope isolation, HTTP routes, slash 
     // 1. GET /open-1c-kit/status fields + doctor 60s TTL cache + ?force=1
     const st1 = await callRoute(ctx1._routes, 'GET', '/open-1c-kit/status');
     assert.equal(st1.status, 200);
-    assert.equal(st1.json.pluginVersion, '0.5.1');
+    assert.equal(st1.json.pluginVersion, PLUGIN_VERSION);
     assert.deepEqual(st1.json.sessionToggles, { rustBslEnabled: true, externalLintEnabled: true });
     assert.equal(st1.json.scope.onecContextMode, 'auto');
     assert.ok(st1.json.dynamicRulesCatalog);
@@ -1011,7 +1012,7 @@ test('v0.5 sessionToggles reboot lifecycle, scope isolation, HTTP routes, slash 
 
     const rHelp = await runCmd('help-1c');
     assert.notEqual(rHelp.kind, 'error');
-    assert.match(rHelp.text, /1C AI Kit v0\.5\.1/);
+    assert.match(rHelp.text, new RegExp(`1C AI Kit v${PLUGIN_VERSION.replace(/\./g, '\\.')}`));
 
     const rPiiOn = await runCmd('pii', 'on');
     assert.equal(rPiiOn.kind, 'success');

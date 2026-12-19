@@ -1,10 +1,23 @@
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 let cachedWinUserSid;
+
+/**
+ * Absolute path to a Windows system tool (%SystemRoot%\System32\<exe>).
+ * A bare name may resolve to a look-alike earlier in PATH (e.g. MSYS whoami from Git Bash,
+ * which does not understand `/user /fo csv`).
+ */
+export function windowsSystemTool(exe) {
+  if (process.platform !== 'win32') return String(exe || '').replace(/\.exe$/i, '');
+  const root = process.env.SystemRoot || process.env.windir || '';
+  const full = root ? join(root, 'System32', exe) : '';
+  return full && existsSync(full) ? full : exe;
+}
 
 /**
  * Resolve and cache the current Windows user SID asynchronously so ACL calls never block the event loop.
@@ -13,7 +26,7 @@ export async function getCurrentWindowsUserSidAsync() {
   if (process.platform !== 'win32') return '';
   if (cachedWinUserSid !== undefined) return cachedWinUserSid;
   try {
-    const { stdout } = await execFileAsync('whoami', ['/user', '/fo', 'csv', '/nh'], {
+    const { stdout } = await execFileAsync(windowsSystemTool('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], {
       windowsHide: true,
       timeout: 3000,
     });
@@ -41,7 +54,7 @@ export async function lockFileToCurrentUser(filePath) {
     : `${process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\` : ''}${process.env.USERNAME || ''}`.trim();
   if (!principal) return;
   try {
-    await execFileAsync('icacls.exe', [
+    await execFileAsync(windowsSystemTool('icacls.exe'), [
       filePath,
       '/inheritance:r',
       '/grant:r',

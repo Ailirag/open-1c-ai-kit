@@ -1748,7 +1748,15 @@ export function defaultStandsFilePath(installBaseDir = '') {
 function normalizeStandRegistryObject(parsed = {}) {
   const stands = {};
   for (const [k, v] of Object.entries(parsed?.stands || {})) {
-    if (v && typeof v === 'object') stands[k] = { ...v };
+    if (!v || typeof v !== 'object') continue;
+    const entry = { ...v };
+    if ('allow_write' in entry) {
+      entry.allow_write = entry.allow_write === true;
+    }
+    if ('disableUnsafeActionProtection' in entry) {
+      entry.disableUnsafeActionProtection = entry.disableUnsafeActionProtection === true;
+    }
+    stands[k] = entry;
   }
   const def = typeof parsed?.default === 'string' && stands[parsed.default]
     ? parsed.default
@@ -1762,12 +1770,39 @@ function normalizeStandFilePathCmp(rawPath = '') {
   return s.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }
 
+const IPV4_LITERAL_RX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
 function normalizeStandHostCmp(rawServer = '') {
   const s = String(rawServer || '').trim().toLowerCase().replace(/^["']|["']$/g, '');
-  if (!s) return { full: '', short: '' };
-  const hostNoPort = s.replace(/:\d+$/, '');
-  const short = hostNoPort.split('.')[0] || hostNoPort;
-  return { full: hostNoPort, short };
+  if (!s) return { full: '', host: '', port: '', short: '', isIp: false };
+  let host = s;
+  let port = '';
+  const ipv6Port = s.match(/^\[([^\]]+)\](?::(\d+))?$/);
+  if (ipv6Port) {
+    host = ipv6Port[1];
+    port = ipv6Port[2] || '';
+  } else {
+    const portMatch = s.match(/^(.+):(\d+)$/);
+    if (portMatch && !portMatch[1].includes(':')) {
+      host = portMatch[1];
+      port = portMatch[2];
+    }
+  }
+  const isIp = IPV4_LITERAL_RX.test(host) || host.includes(':');
+  const short = isIp ? host : (host.split('.')[0] || host);
+  return { full: port ? `${host}:${port}` : host, host, port, short, isIp };
+}
+
+function sameStandServerEndpoint(a, b) {
+  if (!a.host || !b.host) return false;
+  // Different explicit ports point to different 1C server clusters!
+  const portA = a.port || '1541';
+  const portB = b.port || '1541';
+  if (portA !== portB) return false;
+  if (a.host === b.host) return true;
+  // Never collapse IPv4/IPv6 literals by first dotted segment!
+  if (a.isIp || b.isIp) return false;
+  return a.short === b.short;
 }
 
 /**
@@ -1801,7 +1836,7 @@ export function findMatchingStand(standsInput = {}, candidate = {}) {
       return sid;
     }
     if (candKind === 'server' && stKind === 'server' && candRef && stRef && candRef === stRef) {
-      if (candSrv.full && stSrv.full && (candSrv.full === stSrv.full || candSrv.short === stSrv.short)) {
+      if (sameStandServerEndpoint(candSrv, stSrv)) {
         return sid;
       }
     }
@@ -1863,6 +1898,19 @@ export async function upsertStand(standsPath, standId, standConfig, { setDefault
       wasDefault = reg.default === prevKey;
       prevEntry = reg.stands[prevKey];
       delete reg.stands[prevKey];
+    } else if (dedup !== false && !String(standId || '').trim()) {
+      const matchedId = findMatchingStand(reg.stands, { kind, file_path: filePath, server, ref, url });
+      if (matchedId) {
+        targetId = matchedId;
+        deduplicated = true;
+        prevEntry = reg.stands[matchedId];
+        wasDefault = reg.default === matchedId;
+      } else if (Object.hasOwn(reg.stands, cleanId)) {
+        // Different physical stand happened to derive the same slug (e.g. same Ref on another server/port): generate unique ID!
+        let suffix = 2;
+        while (Object.hasOwn(reg.stands, `${cleanId}_${suffix}`)) suffix += 1;
+        targetId = `${cleanId}_${suffix}`;
+      }
     } else if (Object.hasOwn(reg.stands, cleanId)) {
       prevEntry = reg.stands[cleanId];
       wasDefault = reg.default === cleanId;
@@ -1876,6 +1924,9 @@ export async function upsertStand(standsPath, standId, standConfig, { setDefault
       }
     }
 
+    const rawAllowWrite = standConfig?.allow_write !== undefined ? standConfig.allow_write : standConfig?.allowWrite;
+    const strictAllowWrite = rawAllowWrite === true;
+
     reg.stands[targetId] = {
       kind,
       url,
@@ -1888,11 +1939,11 @@ export async function upsertStand(standsPath, standId, standConfig, { setDefault
       auth_mode: (standConfig?.auth_mode === 'windows' || standConfig?.authMode === 'windows' || standConfig?.authMode === 'os') ? 'windows' : 'user',
       user: String(standConfig?.user || '').trim(),
       password_env: passwordEnv,
-      allow_write: Boolean(standConfig?.allow_write ?? standConfig?.allowWrite),
-      disableUnsafeActionProtection: Boolean(
+      allow_write: strictAllowWrite,
+      disableUnsafeActionProtection: (
         standConfig?.disableUnsafeActionProtection !== undefined
-          ? standConfig.disableUnsafeActionProtection
-          : prevEntry?.disableUnsafeActionProtection,
+          ? standConfig.disableUnsafeActionProtection === true
+          : prevEntry?.disableUnsafeActionProtection === true
       ),
     };
     if (setDefault || wasDefault || !reg.default) reg.default = targetId;

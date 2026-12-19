@@ -354,7 +354,7 @@ test('parse1cCheckConfigProblems handles Designer A1/A2/B and ibcmd formats with
   assert.equal(probs[4].severity, 'warning');
 });
 
-test('buildIbcmdArgsForAction uses --threads=3 and build1cExternalArtifact falls back to 1cv8 on empty ibcmd output', async () => {
+test('buildIbcmdArgsForAction omits --threads on 8.3.x import/check and build1cExternalArtifact falls back to 1cv8 on empty ibcmd output', async () => {
   const sandbox = await mkdtemp(join(tmpdir(), 'onec-build-test-'));
   try {
     const ext = process.platform === 'win32' ? '.exe' : '';
@@ -375,7 +375,7 @@ test('buildIbcmdArgsForAction uses --threads=3 and build1cExternalArtifact falls
       sourcePath: srcXml,
       outputPath: outEpf,
     });
-    assert.ok(ibSteps[0].includes('--threads=3'));
+    assert.ok(!ibSteps.some((step) => step.some((arg) => arg.startsWith('--threads='))), 'ibcmd import on 1C 8.3.x must NOT pass --threads=');
 
     const calls = [];
     const res = await build1cExternalArtifact({
@@ -524,6 +524,7 @@ test('cr-sandbox-sync apply_dev catches late >7000-char load error and supports 
     const baseB = join(sandbox, 'base_b');
     await mkdir(join(wsDir, 'CommonModules', 'DemoMod', 'Ext'), { recursive: true });
     await mkdir(baseB, { recursive: true });
+    await writeFile(join(wsDir, 'Configuration.xml'), '<MetaDataObject><Configuration/></MetaDataObject>', 'utf8');
     await writeFile(join(wsDir, 'CommonModules', 'DemoMod', 'Ext', 'Module.bsl'), '// test', 'utf8');
 
     const state = {
@@ -575,7 +576,7 @@ test('cr-sandbox-sync apply_dev catches late >7000-char load error and supports 
       state,
       ibcmdRunner: async (_exe, callArgs) => {
         ibcmdCalls += 1;
-        assert.ok(callArgs.includes('--threads=3'));
+        assert.ok(!callArgs.some((a) => a.startsWith('--threads=')), 'ibcmd infobase config import must NOT pass --threads= on 1C 8.3.x');
         const err = new Error('Ссылка на неизвестный предопределенный элемент');
         err.stderr = 'Ссылка на неизвестный предопределенный элемент';
         throw err;
@@ -630,7 +631,7 @@ test('cr-sandbox-sync apply_dev catches late >7000-char load error and supports 
     assert.ok(expArgs.includes('--threads=3'));
     assert.ok(expArgs.includes('--sync'));
     const impArgs = buildIbcmdSandboxImportArgs({ devBasePath: baseB, workspaceDir: wsDir, dataDir: sandbox, files: ['a.bsl'] });
-    assert.ok(impArgs.importArgs.includes('--threads=3'));
+    assert.ok(!impArgs.importArgs.some((a) => a.startsWith('--threads=')), 'ibcmd import files must not pass --threads= on 1C 8.3.x');
   } finally {
     await rm(sandbox, { recursive: true, force: true });
   }

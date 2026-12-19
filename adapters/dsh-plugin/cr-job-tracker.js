@@ -7,10 +7,51 @@ import { dirname, join, resolve } from 'node:path';
 
 const DEFAULT_STALL_THRESHOLD_SEC = 300;
 const DEFAULT_WALK_BUDGET_MS = 1500;
+/** Maximum seconds a job may stay in `starting` without PID before being treated as failed to start. */
+export const STARTING_GRACE_SEC = 120;
 
 export function getCrJobsRootDir() {
   const override = String(process.env.ONEC_CR_JOBS_DIR || '').trim();
   return override ? resolve(override) : join(tmpdir(), 'onec-cr-jobs');
+}
+
+/**
+ * Physical Base A lock key so two dumps targeting different XML directories never overlap on the same Base A.
+ */
+export function getBaseAJobKey({ ibFilePath = '', ibServer = '', ibRef = '' } = {}) {
+  const file = String(ibFilePath || '').trim();
+  if (file) return resolve(file);
+  const srv = String(ibServer || '').trim();
+  const ref = String(ibRef || '').trim();
+  if (!srv || !ref) return '';
+  const safe = `${srv}__${ref}`.toLowerCase().replace(/[^\w.-]+/g, '_');
+  return join(getCrJobsRootDir(), '_bases', safe);
+}
+
+/** Dedicated sidecar written only by repo-ops.ps1 (eliminates Node/PS race on the main job file). */
+export function getPsStateFilePath(jobFile) {
+  return jobFile ? `${jobFile}.ps.json` : '';
+}
+
+/** File where background powershell wrapper stderr is captured. */
+export function getWrapperStderrLogPath(jobFile) {
+  return jobFile ? `${jobFile}.stderr.log` : '';
+}
+
+export function readWrapperStderrTail(logPath, maxChars = 2000) {
+  if (!logPath) return '';
+  try {
+    if (!existsSync(logPath)) return '';
+    const raw = readFileSync(logPath);
+    let text = raw.toString('utf8');
+    if (text.includes('\uFFFD')) {
+      try { text = new TextDecoder('windows-1251').decode(raw); } catch { /* keep utf8 */ }
+    }
+    text = text.replace(/\r\n/g, '\n').trim();
+    return text.length > maxChars ? text.slice(-maxChars) : text;
+  } catch {
+    return '';
+  }
 }
 
 export function getCrJobsDir(workspaceDir) {
@@ -45,21 +86,43 @@ export function getActivePointerPath(workspaceDir) {
   return join(getCrJobsDir(workspaceDir), 'active.json');
 }
 
-export function readJobRecord(jobFile) {
-  if (!jobFile || !existsSync(jobFile)) return null;
-  try {
-    const raw = readFileSync(jobFile, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
+function readJsonObject(file) {
+  if (!file || !existsSync(file)) return null;
+  // Retry briefly on Windows atomic rename windows.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const raw = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      if (!existsSync(file)) return null;
+    }
   }
+  return null;
+}
+
+/**
+ * Job record = main file (written by Node) + sidecar `*.ps.json` (written by PowerShell).
+ * PowerShell fields overlay Node fields, except final status set explicitly by Node (`statusSetBy: 'node'`).
+ */
+export function readJobRecord(jobFile) {
+  if (!jobFile) return null;
+  const main = readJsonObject(jobFile);
+  const ps = readJsonObject(getPsStateFilePath(jobFile));
+  if (!main && !ps) return null;
+  const merged = { ...(main || {}), ...(ps || {}) };
+  if (main?.statusSetBy === 'node') {
+    merged.status = main.status;
+    merged.error = main.error || '';
+    merged.statusSetBy = 'node';
+  }
+  return merged;
 }
 
 export function writeJobRecordAtomic(jobFile, patch = {}) {
   if (!jobFile) return null;
   mkdirSync(dirname(jobFile), { recursive: true });
-  const prev = readJobRecord(jobFile) || {};
+  const prev = readJsonObject(jobFile) || {};
   const next = { ...prev, ...patch };
   const tmpFile = `${jobFile}.tmp.${process.pid}.${Date.now()}.${randomBytes(3).toString('hex')}`;
   writeFileSync(tmpFile, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
@@ -165,8 +228,13 @@ export function findActiveJobForWorkspace(workspaceDir, opts = {}) {
     clearActiveJobPointer(workspaceDir, ptrData.jobId);
     return null;
   }
-  if (record.status !== 'running') {
+  if (record.status !== 'running' && record.status !== 'starting') {
     return { jobFile: ptrData.jobFile, record, alive: false };
+  }
+  if (record.status === 'starting' && !record.platformPid && !record.wrapperPid) {
+    const startedMs = record.startedAt ? Date.parse(record.startedAt) : 0;
+    const young = Number.isFinite(startedMs) && startedMs > 0 && (Date.now() - startedMs) < STARTING_GRACE_SEC * 1000;
+    return { jobFile: ptrData.jobFile, record, alive: young, platformAlive: false, wrapperAlive: false };
   }
   const platformAlive = isProcessAlive(record.platformPid, /1cv8/i, opts);
   const wrapperAlive = isProcessAlive(record.wrapperPid, /powershell|pwsh/i, opts);
@@ -250,7 +318,7 @@ export function inspectDumpProgress(outputPath, logFile = '', opts = {}) {
 }
 
 /**
- * Evaluate live job health, progress delta, stall detection, and crashed-PID detection.
+ * Evaluate live job health, progress delta, stall detection, starting grace, and crashed-PID detection.
  */
 export function evaluateJobProgress(jobRecord, opts = {}) {
   const nowMs = Number(opts.nowMs) || Date.now();
@@ -289,6 +357,19 @@ export function evaluateJobProgress(jobRecord, opts = {}) {
     status = 'failed';
     error = error || 'Процесс 1cv8.exe завершился аварийно без записи итогового статуса.';
   }
+  if (status === 'starting') {
+    if (alive) {
+      status = 'running';
+    } else if (jobRecord?.wrapperPid || jobRecord?.platformPid) {
+      status = 'failed';
+      error = error || 'Фоновая выгрузка не запустилась: процесс powershell завершился, не отметив запуск 1cv8.exe. XML не выгружен.';
+      const stderrTail = readWrapperStderrTail(jobRecord?.stderrLog || '');
+      if (stderrTail && !error.includes(stderrTail)) error = `${error}\nstderr обёртки:\n${stderrTail}`;
+    } else if (elapsedSec >= STARTING_GRACE_SEC) {
+      status = 'failed';
+      error = error || `Фоновая выгрузка не запустилась: за ${elapsedSec} с процесс powershell/1cv8.exe так и не отметился в журнале задачи. XML не выгружен.`;
+    }
+  }
 
   const stalled = status === 'running' && alive && idleSec >= stallThresholdSec;
 
@@ -312,4 +393,35 @@ export function evaluateJobProgress(jobRecord, opts = {}) {
       truncated: progress.truncated,
     },
   };
+}
+
+/**
+ * Decide whether detached job polling should keep waiting or finish.
+ * Tolerates transient missing responses (up to `maxMisses`) during atomic rename windows.
+ */
+export function resolveDetachedJobOutcome(resOrOpts, prevMissesArg = 0, maxMissesArg = 3) {
+  let res = resOrOpts;
+  let err = null;
+  let prevMisses = prevMissesArg;
+  let maxMisses = maxMissesArg;
+  if (
+    resOrOpts && typeof resOrOpts === 'object'
+    && ('res' in resOrOpts || 'err' in resOrOpts || 'prevMisses' in resOrOpts)
+  ) {
+    res = resOrOpts.res ?? null;
+    err = resOrOpts.err ?? null;
+    prevMisses = resOrOpts.prevMisses ?? prevMissesArg;
+    maxMisses = resOrOpts.maxMisses ?? maxMissesArg;
+  }
+  if (!err && res && res.inProgress === true) return { action: 'wait', misses: 0 };
+  if (!err && res && res.inProgress === false) {
+    return { action: 'finish', ok: Boolean(res.ok), error: String(res.error || ''), misses: 0 };
+  }
+  const misses = Math.max(0, Number(prevMisses) || 0) + 1;
+  const errMsg = err
+    ? String(err?.message || err)
+    : String(res?.error || `Статус фоновой задачи 1С не получен (${misses} попыток подряд).`);
+  return misses >= maxMisses
+    ? { action: 'finish', ok: false, error: errMsg, misses }
+    : { action: 'wait', misses };
 }

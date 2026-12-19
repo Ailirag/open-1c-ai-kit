@@ -4,23 +4,21 @@
  *
  * Zero external npm dependencies required (pure Node.js ESM).
  *
- * 6-stage gate:
- *  [1/6] Syntax Gate: `node --check` on every `.js`/`.mjs` file in `adapters/dsh-plugin/` + no merge markers.
- *  [2/6] Static Hazard Gate (`client.js`): ReferenceError hazards (undeclared PascalCase components in `h(...)`,
+ * 7-stage gate:
+ *  [1/7] Syntax Gate: `node --check` on every `.js`/`.mjs` file in `adapters/dsh-plugin/` + no merge markers.
+ *  [2/7] Static Hazard Gate (`client.js`): ReferenceError hazards (undeclared PascalCase components in `h(...)`,
  *        top-level scope of `formatCrRunBadge` & `CR_ACTION_TOOLTIPS`, bare `state.`, required P0 features).
- *  [3/6] API Contract Gate (`client.js` <-> `index.js`): extracts every literal `/open-1c-kit/...` route from
+ *  [3/7] API Contract Gate (`client.js` <-> `index.js`): extracts every literal `/open-1c-kit/...` route from
  *        `client.js` and verifies each is registered in `createKitManagerHandlers()` from `index.js`.
- *  [4/6] Isolated Backend Runtime Gate: `createMockCordisCtx()` + `mkdtempSync` + `apply(ctx, { sandboxMode: true, ... })`
- *        -> verifies HTTP routes, guards, PII middleware, `ctx.tools` registration, and `sessionToggles` reboot lifecycle
- *        (boot true -> disable -> `onec_check_bsl` returns `{ ok: true, skipped: true }` -> dispose -> 2nd boot -> true).
- *  [5/6] Slash Commands Smoke Gate: executes safe commands (`/help-1c`, `/bsl-guard status`, `/pii status`,
+ *  [4/7] Isolated Backend Runtime Gate: `createMockCordisCtx()` + `mkdtempSync` + `apply(ctx, { sandboxMode: true, ... })`
+ *        -> verifies HTTP routes (`auth: 'required'`), guards, PII middleware, `ctx.tools` registration, and `sessionToggles` reboot lifecycle.
+ *  [5/7] Slash Commands Smoke Gate: executes safe commands (`/help-1c`, `/bsl-guard status`, `/pii status`,
  *        `/1c-mode status`, `/cr-profile`, `/receipt`) and asserts non-empty text and `kind !== 'error'`.
- *  [6/6] Headless Zero-Dep Mini-React Smoke Render: `KitErrorBoundary` intentionally does NOT swallow errors!
- *        Mounts `client.js` in `vm.runInNewContext` with a rich populated payload (2 workspaces + FTS, 2 stands
- *        file+server, active CR profile with CF+CFE+slots+`crLastRuns`+`crBgJob`, guards, `sessionToggles`, `scope`,
- *        `platforms`, `dynamicRulesCatalog`), clicks all 3 tabs (`work`, `team`, `env`), renders all auxiliary slots,
- *        opens `ChatKitChip` popover (mode switcher + CR ops + CR profiles), and opens key drawers (project, stand,
- *        cr-profile, agent-preview).
+ *  [6/7] Headless Zero-Dep Mini-React Smoke Render: `KitErrorBoundary` intentionally does NOT swallow errors!
+ *  [7/7] DSH 0.3 Compatibility & P0 Regression Gate: `auth: 'required'` + fail-closed `admitHttpRequest`,
+ *        `startNativeDshJob` synchronous `{ cancel, done }` contract + non-rejecting `done` + `{ callId, rootCallId }`,
+ *        `toLosslessJsonValue` lossless JSON sanitization, `client.js` `credentials: 'same-origin'`,
+ *        no `--threads=` on `ibcmd` 8.3.x `import`/`check`, and `package.json` `files` parity.
  */
 
 import assert from 'node:assert/strict';
@@ -267,7 +265,7 @@ function runSyntaxGate() {
   if (mergeIssues.length > 0) {
     throw new Error(`Merge conflict markers found:\n  - ${mergeIssues.join('\n  - ')}`);
   }
-  console.log(`[1/6] OK: node --check & merge-marker check passed for ${files.length} .js/.mjs files`);
+  console.log(`[1/7] OK: node --check & merge-marker check passed for ${files.length} .js/.mjs files`);
 }
 
 // ============================================================================
@@ -331,7 +329,7 @@ function runStaticHazardGate() {
   if (issues.length > 0) {
     throw new Error(`Static ReferenceError hazard check failed (${issues.length} issue(s)):\n  - ${issues.join('\n  - ')}`);
   }
-  console.log('[2/6] OK: static ReferenceError hazard & P0 invariant check passed for client.js');
+  console.log('[2/7] OK: static ReferenceError hazard & P0 invariant check passed for client.js');
 }
 
 // ============================================================================
@@ -389,7 +387,7 @@ async function runApiContractGate(tmpDir) {
     }
 
     console.log(
-      `[3/6] OK: API contract check passed (${clientRoutes.size} client.js routes verified against ${registeredRoutes.size} index.js handlers)`,
+      `[3/7] OK: API contract check passed (${clientRoutes.size} client.js routes verified against ${registeredRoutes.size} index.js handlers)`,
     );
   } finally {
     handlers._stopScheduler?.();
@@ -760,7 +758,7 @@ async function runBackendAndSlashGates(tmpDir) {
       'sessionToggles.rustBslEnabled must reset to true on fresh boot (must not persist to disk)',
     );
     console.log(
-      `[4/6] OK: isolated backend runtime gate passed (${host2.routes.size} routes, ${host2.tools.size} tools, ${host2.agentPresets.size} role presets, systemPrompt tools map & sessionToggles reboot reset verified)`,
+      `[4/7] OK: isolated backend runtime gate passed (${host2.routes.size} routes, ${host2.tools.size} tools, ${host2.agentPresets.size} role presets, systemPrompt tools map & sessionToggles reboot reset verified)`,
     );
 
     assert.ok(
@@ -790,7 +788,7 @@ async function runBackendAndSlashGates(tmpDir) {
       }
       slashSummary.push(`${tc.label}(${text.trim().length}ch)`);
     }
-    console.log(`[5/6] OK: slash commands smoke gate passed (${host2.commands.size} registered; verified ${slashSummary.join(', ')})`);
+    console.log(`[5/7] OK: slash commands smoke gate passed (${host2.commands.size} registered; verified ${slashSummary.join(', ')})`);
   } finally {
     host2.dispose();
   }
@@ -1558,13 +1556,111 @@ async function runClientSmokeRenderGate(baselineStatus) {
     docStub.dispatchEvent(new MockEvent('visibilitychange'));
 
     console.log(
-      `[6/6] OK: headless client.js smoke render passed for ${ALL_TABS.length} tabs [${renderedTabs.join(', ')}] + ${auxSlots.length} auxiliary slots + ${branches.length} branches [${branches.join(', ')}]`,
+      `[6/7] OK: headless client.js smoke render passed for ${ALL_TABS.length} tabs [${renderedTabs.join(', ')}] + ${auxSlots.length} auxiliary slots + ${branches.length} branches [${branches.join(', ')}]`,
     );
   } finally {
     miniReact.cleanupAllEffects();
     for (const id of activeTimers) clearTimeout(id);
     activeTimers.clear();
   }
+}
+
+async function runDsh03CompatGate(tmpDir) {
+  const indexMod = await import(pathToFileURL(join(PLUGIN_DIR, 'index.js')).href);
+  const nativeJobMod = await import(pathToFileURL(join(PLUGIN_DIR, 'native-job.js')).href);
+  const platformMod = await import(pathToFileURL(join(PLUGIN_DIR, 'platform-tools.js')).href);
+  const sandboxMod = await import(pathToFileURL(join(PLUGIN_DIR, 'cr-sandbox-sync.js')).href);
+
+  // 1. Every registered HTTP route must declare auth: 'required' (DSH 0.3)
+  const recordedRegs = [];
+  const baseHost = createMockCordisCtx(indexMod.inject || ['webServer']);
+  const origRegister = baseHost.ctx.webServer.register;
+  baseHost.ctx.webServer.register = (reg) => {
+    recordedRegs.push(reg);
+    return origRegister(reg);
+  };
+  indexMod.apply(baseHost.ctx, {
+    sandboxMode: true,
+    onecLiteStatePath: join(tmpDir, 'dsh03-lite.json'),
+    kitUiStatePath: join(tmpDir, 'dsh03-ui.json'),
+    standsPath: join(tmpDir, 'dsh03-stands.json'),
+    dshProfileDir: join(tmpDir, 'dsh03-profile'),
+    globalSkillsDir: join(tmpDir, 'dsh03-skills'),
+    runner: async () => ({ stdout: '{"ok":true}', stderr: '' }),
+  });
+  assert.ok(recordedRegs.length >= 35, `Expected >= 35 HTTP routes, got ${recordedRegs.length}`);
+  const missingAuth = recordedRegs.filter((r) => r.auth !== 'required').map((r) => r.path);
+  assert.deepEqual(missingAuth, [], `HTTP routes missing auth: 'required': ${missingAuth.join(', ')}`);
+  baseHost.dispose();
+
+  // 2. admitHttpRequest must fail closed on DSH 0.2 reject/throw and accept DSH 0.3 peer
+  const makeRes = () => {
+    const out = { status: 0, body: '' };
+    return {
+      out,
+      writeHead(code) { out.status = code; },
+      end(data) { out.body = String(data || ''); },
+    };
+  };
+  const rPeer = makeRes();
+  assert.equal(await indexMod.admitHttpRequest({ get: () => ({ admit: () => false }) }, {}, rPeer, { id: 'p1' }), true);
+  const rDeny = makeRes();
+  assert.equal(await indexMod.admitHttpRequest({ get: () => ({ admit: () => false }) }, {}, rDeny, undefined), false);
+  assert.equal(rDeny.out.status, 403);
+  const rThrow = makeRes();
+  assert.equal(await indexMod.admitHttpRequest({ get: () => ({ admit: () => { throw new Error('boom'); } }) }, {}, rThrow, undefined), false);
+  assert.equal(rThrow.out.status, 403);
+
+  // 3. startNativeDshJob matches real @deepseek-ai/dsh-jobs contract (sync { cancel, done }, never rejects)
+  let capturedSpec = null;
+  let capturedHandle = null;
+  const mockJobsSvc = {
+    start(spec) {
+      capturedSpec = spec;
+      capturedHandle = spec.run({ id: 'job-03' });
+      return 'job-03';
+    },
+  };
+  const started = nativeJobMod.startNativeDshJob(mockJobsSvc, {
+    kind: 'onec-cr',
+    label: 'Smoke Job',
+    owner: 'sess-1',
+    toolCallId: 'call-1',
+    work: async () => { throw new Error('simulated crash'); },
+  });
+  assert.equal(started.id, 'job-03');
+  assert.equal(started.started, true);
+  assert.deepEqual(capturedSpec.toolCall, { callId: 'call-1', rootCallId: 'call-1' });
+  assert.equal(typeof capturedHandle.cancel, 'function');
+  assert.equal(typeof capturedHandle.done?.then, 'function');
+  const outcome = await capturedHandle.done;
+  assert.equal(outcome.status, 'failed');
+
+  // 4. toLosslessJsonValue strips undefined/NaN/BigInt safely
+  const sanitized = indexMod.toLosslessJsonValue({ ok: true, undef: undefined, badNum: Number.NaN, big: 42n, nested: { drop: undefined, keep: 'x' } });
+  assert.deepEqual(sanitized, { ok: true, badNum: null, big: '42', nested: { keep: 'x' } });
+  assert.equal('undef' in sanitized, false);
+
+  // 5. client.js uses credentials: 'same-origin' and has no raw fetch() outside apiFetch
+  const clientSrc = readFileSync(join(PLUGIN_DIR, 'client.js'), 'utf8');
+  assert.ok(clientSrc.includes("credentials: 'same-origin'"), 'client.js must pass credentials: same-origin');
+  const rawFetchCount = (clientSrc.match(/\bfetch\s*\(/g) || []).length;
+  assert.equal(rawFetchCount, 1, `client.js must route all fetches through apiFetch (found ${rawFetchCount} raw fetch calls)`);
+
+  // 6. ibcmd 8.3.x compatibility: no --threads= on import/check
+  const epfSteps = platformMod.buildIbcmdArgsForAction({ action: 'compile_epf', dbPath: tmpDir, sourcePath: join(tmpDir, 'x.xml'), outputPath: join(tmpDir, 'x.epf') });
+  assert.ok(!epfSteps.flat().some((a) => String(a).startsWith('--threads=')), 'platform-tools ibcmd must not pass --threads=');
+  const impArgs = sandboxMod.buildIbcmdSandboxImportArgs({ devBasePath: tmpDir, workspaceDir: tmpDir, dataDir: tmpDir, fullImport: true });
+  assert.ok(!impArgs.importArgs.some((a) => String(a).startsWith('--threads=')), 'cr-sandbox-sync ibcmd import must not pass --threads=');
+
+  // 7. package.json files parity (all top-level *.js runtime modules listed in package.json files)
+  const pkg = JSON.parse(readFileSync(join(PLUGIN_DIR, 'package.json'), 'utf8'));
+  assert.equal(pkg.version, indexMod.PLUGIN_VERSION, 'package.json version must match PLUGIN_VERSION');
+  const runtimeJsFiles = readdirSync(PLUGIN_DIR).filter((f) => f.endsWith('.js'));
+  const missingInPkg = runtimeJsFiles.filter((f) => !pkg.files.includes(f));
+  assert.deepEqual(missingInPkg, [], `Runtime JS files missing from package.json files[]: ${missingInPkg.join(', ')}`);
+
+  console.log(`[7/7] OK: DSH 0.3 compatibility & P0 regression gate passed (${recordedRegs.length} auth:required routes, fail-closed admit, native-job, lossless JSON, 8.3.x ibcmd, ${runtimeJsFiles.length} packaged JS modules)`);
 }
 
 async function main() {
@@ -1578,9 +1674,10 @@ async function main() {
     await runApiContractGate(tmpDir);
     const baselineStatus = await runBackendAndSlashGates(tmpDir);
     await runClientSmokeRenderGate(baselineStatus);
+    await runDsh03CompatGate(tmpDir);
 
     const elapsedMs = Date.now() - startedAt;
-    console.log(`[PASS] All @open-1c-ai/dsh-kit-manager pre-publish verification gates passed in ${elapsedMs}ms`);
+    console.log(`[PASS] All 7 @open-1c-ai/dsh-kit-manager pre-publish verification gates passed in ${elapsedMs}ms`);
     process.exit(0);
   } catch (err) {
     console.error(`[FAIL] @open-1c-ai/dsh-kit-manager pre-publish verification failed:\n${err?.stack || err}`);

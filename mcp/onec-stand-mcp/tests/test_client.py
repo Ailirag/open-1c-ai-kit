@@ -204,3 +204,38 @@ def test_per_stand_allow_write(tmp_path, monkeypatch):
     )
     res = c_rw.run_bsl("Результат = 1;", rollback=False)
     assert res["ok"] is True
+
+
+def test_allow_write_requires_strict_boolean_true(tmp_path, monkeypatch):
+    from onec_stand_mcp.client import list_stands
+
+    stands_file = tmp_path / "stands_strict.json"
+    stands_file.write_text(
+        json.dumps(
+            {
+                "default": "str_false",
+                "stands": {
+                    "str_false": {"url": "http://localhost/sf", "role": "dev", "allow_write": "false"},
+                    "str_true": {"url": "http://localhost/st", "role": "dev", "allow_write": "true"},
+                    "int_one": {"url": "http://localhost/i1", "role": "dev", "allow_write": 1},
+                    "bool_true": {"url": "http://localhost/bt", "role": "dev", "allow_write": True},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ONEC_STANDS_FILE", str(stands_file))
+    monkeypatch.delenv("ONEC_STAND_ALLOW_WRITE", raising=False)
+
+    listed = {s["id"]: s for s in list_stands()["stands"]}
+    assert listed["str_false"]["allow_write"] is False
+    assert listed["str_true"]["allow_write"] is False
+    assert listed["int_one"]["allow_write"] is False
+    assert listed["bool_true"]["allow_write"] is True
+
+    for sid in ("str_false", "str_true", "int_one"):
+        cfg = StandConfig.from_env(sid)
+        assert cfg.allow_write is False
+        with pytest.raises(PermissionError, match="ONEC_STAND_ALLOW_WRITE"):
+            StandClient(stand=sid).run_bsl("Результат = 1;", rollback=False)
+
