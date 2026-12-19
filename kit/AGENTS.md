@@ -43,14 +43,14 @@
 
 - **Быстрые ответы, исследования и документация:** `1c-quick-lookup`, `1c-deep-dive`, `1c-user-docs`, `1c-word-fill`, `1c-word-template-author`, `1c-archify`, `1c-caveman-brief`
 - **Анализ и проектирование:** `1c-business-analysis`, `1c-grill-requirements`, `1c-system-analysis`, `1c-impact-analysis`, `1c-data-model-design`, `1c-architecture-design`
-- **Разработка, хранилище и отладка:** `1c-implement-feature`, `1c-quick-fix`, `1c-repository-manage`, `1c-bsl-check-and-fix`, `1c-debug-and-diagnose`, `1c-layout-from-excel`, `1c-change-package`, `1c-merge-vendor-update`
+- **Разработка, хранилище и отладка:** `1c-implement-feature`, `1c-quick-fix`, `1c-minimal-change`, `1c-repository-manage`, `1c-bsl-check-and-fix`, `1c-debug-and-diagnose`, `1c-layout-from-excel`, `1c-change-package`, `1c-merge-vendor-update`
 - **Ревью, тесты и контроль качества:** `1c-code-review`, `1c-review-lens`, `1c-qa-test-plan`, `1c-write-tests`, `1c-self-review-and-docs`
 - **Проектный цикл (OpenSpec):** `1c-openspec-flow` (`/opsx-propose` для средних и крупных задач)
 
 ## Инструменты и слэш-команды DSH (`@open-1c-ai/dsh-kit-manager`)
 
 - **Динамические правила по касанию:** тематические правила из `rules/` и `.dsh/rules/*.md` (с YAML frontmatter `paths`/`keywords`/`tools`/`commands`) подставляются автоматически при обращении к соответствующим файлам, инструментам или формулировкам в чате.
-- **Документы, Хранилище, настройка и сборки:** используй `onec_read_document` для чтения `.docx`/`.xlsx`/`.pptx`/`.odt`/`.pdf` без Office/Python, `onec_check_bsl` для проверки BSL и запросов, `onec_check_xml_integrity` для контроля XML/UUID, `onec_build_artifact` / `onec_parse_check_log` для сборки `.epf`/`.erf`/`.cfe` и разбора ошибок `CheckConfig`, `onec_cr_repo_ops` / `onec_cr_sandbox_sync` для безопасного цикла Хранилища 1С, а `onec_kit_help` / `onec_kit_configure` — для диагностики и интерактивной настройки среды.
+- **Документы, Хранилище, Git-сборка и автотесты:** используй `onec_read_document` для чтения `.docx`/`.xlsx`/`.pptx`/`.odt`/`.pdf` без Office/Python, `onec_source_snapshot` для локальных ссылок на удалённые модули `onec_lite`, `onec_check_bsl` для проверки BSL и запросов, `onec_check_xml_integrity` для контроля XML/UUID, `onec_build_artifact` / `onec_parse_check_log` для сборки `.epf`/`.erf`/`.cfe` и разбора ошибок `CheckConfig`, `onec_git_build` для режима «Локальный Git → build/» (worktree, `delta.cf` + `merge-settings.xml`, `.cfe`, `apply_partial`), `onec_run_tests` / `onec_run_vanessa` для прогона YAxUnit и Vanessa Automation с JUnit-отчётами, `onec_cr_repo_ops` / `onec_cr_sandbox_sync` для безопасного цикла Хранилища 1С, а `onec_kit_help` / `onec_kit_configure` — для диагностики и интерактивной настройки среды.
 - **Команды в чате:** `/help-1c` (диагностика среды без секретов), `/receipt` (HTML-акт приёмки с SHA-256 и JUnit), `/bsl-guard`, `/pii`, `/opsx-propose`, `/1c-mode`, `/cr-profile`.
 
 ## Дисциплина доказательств

@@ -8,8 +8,10 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:pa
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { normalizeCrBindingEntry, parseCrRepoAddress } from './cr-sandbox-sync.js';
+import { normalizeGitBuildConfig } from './git-build-manager.js';
 import { normalizeGuardsConfig } from './onec-guards.js';
 import { sortPlatformsByPriority } from './platform-tools.js';
+import { normalizeVanessaConfig } from './vanessa-defaults.js';
 
 const execFileAsync = promisify(execFile);
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -404,10 +406,17 @@ export function buildCrRuntimeState(uiState = {}, standsRegistry = { stands: {} 
     user: String(s.user || ''),
     password_env: String(s.password_env || ''),
     allow_write: Boolean(s.allow_write),
+    allowAgentPartialLoad: s.allowAgentPartialLoad === true,
     disableUnsafeActionProtection: Boolean(s.disableUnsafeActionProtection),
   }));
+  const deliveryMode = ui.deliveryMode === 'cr_two_base'
+    ? 'cr_two_base'
+    : (ui.deliveryMode === 'git_build' ? 'git_build' : '');
   return {
     devKit: {
+      deliveryMode,
+      gitBuild: normalizeGitBuildConfig(ui.gitBuild || {}),
+      vanessa: normalizeVanessaConfig(ui.vanessa || {}),
       crRepo: { enabled: Boolean(guards.crRepoEnabled) },
       crSandbox: {},
       crProfiles: cr.profiles,
@@ -429,6 +438,9 @@ export async function readUiState(uiStatePath = defaultKitUiStatePath(), opts = 
     guards: normalizeGuardsConfig(raw.guards || {}),
     scope: normalizeScopeConfig(raw.scope || {}),
     cr: normalizeCrState(raw.cr || {}),
+    deliveryMode: raw.deliveryMode === 'cr_two_base' ? 'cr_two_base' : (raw.deliveryMode === 'git_build' ? 'git_build' : ''),
+    gitBuild: normalizeGitBuildConfig(raw.gitBuild || {}),
+    vanessa: normalizeVanessaConfig(raw.vanessa || {}),
   };
 }
 
@@ -478,6 +490,17 @@ export async function updateUiState(uiStatePath = defaultKitUiStatePath(), patch
     }
     if (p.schedule !== undefined) {
       next.schedule = { ...(cur.schedule || {}), ...(p.schedule || {}) };
+    }
+    if (p.deliveryMode !== undefined) {
+      next.deliveryMode = p.deliveryMode === 'cr_two_base'
+        ? 'cr_two_base'
+        : (p.deliveryMode === 'git_build' ? 'git_build' : '');
+    }
+    if (p.gitBuild !== undefined || cur.gitBuild !== undefined) {
+      next.gitBuild = normalizeGitBuildConfig({ ...(cur.gitBuild || {}), ...(p.gitBuild || {}) });
+    }
+    if (p.vanessa !== undefined || cur.vanessa !== undefined) {
+      next.vanessa = normalizeVanessaConfig({ ...(cur.vanessa || {}), ...(p.vanessa || {}) });
     }
     return next;
   }, { indent: 2, fallback: {}, onWarn: opts.onWarn });
@@ -1753,6 +1776,9 @@ function normalizeStandRegistryObject(parsed = {}) {
     if ('allow_write' in entry) {
       entry.allow_write = entry.allow_write === true;
     }
+    if ('allowAgentPartialLoad' in entry) {
+      entry.allowAgentPartialLoad = entry.allowAgentPartialLoad === true;
+    }
     if ('disableUnsafeActionProtection' in entry) {
       entry.disableUnsafeActionProtection = entry.disableUnsafeActionProtection === true;
     }
@@ -1940,6 +1966,11 @@ export async function upsertStand(standsPath, standId, standConfig, { setDefault
       user: String(standConfig?.user || '').trim(),
       password_env: passwordEnv,
       allow_write: strictAllowWrite,
+      allowAgentPartialLoad: (
+        standConfig?.allowAgentPartialLoad !== undefined
+          ? standConfig.allowAgentPartialLoad === true
+          : prevEntry?.allowAgentPartialLoad === true
+      ),
       disableUnsafeActionProtection: (
         standConfig?.disableUnsafeActionProtection !== undefined
           ? standConfig.disableUnsafeActionProtection === true

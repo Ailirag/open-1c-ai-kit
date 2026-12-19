@@ -464,7 +464,7 @@ test('P1 onec-guards: metadataXmlGuard, FileRevertGuard, ToolRepeatGuard, Async/
 });
 
 test('P1 integration: set_guards preserves metadataXmlGuard enum, analyst roles have shell, COM policy & delivery ledger lock', async () => {
-  assert.equal(PLUGIN_VERSION, '0.5.3');
+  assert.match(PLUGIN_VERSION, /^0\.(?:5\.[3-9]|[6-9]\.\d+)$/);
   assert.match(STAND_DATA_ACCESS_POLICY, /V83\.COMConnector/);
   assert.match(STAND_DATA_ACCESS_POLICY, /onec_stand/);
 

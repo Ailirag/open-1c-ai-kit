@@ -430,6 +430,7 @@ function createMockCordisCtx(declaredInject = []) {
   const commands = new Map();
   const events = new Map();
   const systemPrompts = [];
+  const systemPromptSections = [];
   const agentPresets = new Map();
 
   const services = {
@@ -437,6 +438,13 @@ function createMockCordisCtx(declaredInject = []) {
       context(fn) {
         systemPrompts.push(fn);
         return () => {};
+      },
+      section(def) {
+        systemPromptSections.push(def);
+        return () => {
+          const idx = systemPromptSections.indexOf(def);
+          if (idx >= 0) systemPromptSections.splice(idx, 1);
+        };
       },
     },
     agentPresets: {
@@ -556,7 +564,7 @@ function createMockCordisCtx(declaredInject = []) {
     }
   };
 
-  return { ctx, tools, routes, commands, events, systemPrompts, agentPresets, dispose };
+  return { ctx, tools, routes, commands, events, systemPrompts, systemPromptSections, agentPresets, dispose };
 }
 
 async function invokeRoute(routesMap, method, path, bodyObj = null) {
@@ -648,7 +656,7 @@ async function runBackendAndSlashGates(tmpDir) {
     assert.equal(scopeRes.status, 200, `POST /open-1c-kit/scope failed: ${scopeRes.raw}`);
     assert.equal(scopeRes.json?.ok, true);
 
-    // Check all 9 required tools registered
+    // Check all 13 required tools registered
     const requiredTools = [
       'onec_read_document',
       'onec_check_xml_integrity',
@@ -659,10 +667,18 @@ async function runBackendAndSlashGates(tmpDir) {
       'onec_kit_configure',
       'onec_cr_repo_ops',
       'onec_cr_sandbox_sync',
+      'onec_source_snapshot',
+      'onec_git_build',
+      'onec_run_tests',
+      'onec_run_vanessa',
     ];
     for (const toolName of requiredTools) {
       assert.ok(host1.tools.has(toolName), `Expected tool "${toolName}" to be registered`);
     }
+    assert.ok(
+      host1.systemPromptSections.some((s) => s && s.name === 'open-1c:1c-code-links' && s.order === 9050 && s.interpolate === false),
+      'Expected static systemPrompt.section "open-1c:1c-code-links" (order 9050, interpolate: false) to be registered',
+    );
 
     // Check all 6 native DSH role presets registered in ctx.agentPresets with valid @deepseek-ai/dsh-persona prefix
     const expectedPresetIds = [

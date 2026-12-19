@@ -77,6 +77,8 @@ export const DEFAULT_GUARDS_CONFIG = Object.freeze({
   rejectInvalidBsl: false,
   piiFilterEnabled: false,
   crRepoEnabled: false,
+  engineeringCycleEnabled: false,
+  vanessaTestsEnabled: false,
 });
 
 export function normalizeMetadataXmlGuardMode(raw, fallback = DEFAULT_GUARDS_CONFIG.metadataXmlGuard) {
@@ -114,6 +116,8 @@ export function normalizeGuardsConfig(raw = {}) {
     rejectInvalidBsl: Boolean(src.rejectInvalidBsl),
     piiFilterEnabled: Boolean(src.piiFilterEnabled),
     crRepoEnabled: Boolean(src.crRepoEnabled),
+    engineeringCycleEnabled: Boolean(src.engineeringCycleEnabled),
+    vanessaTestsEnabled: Boolean(src.vanessaTestsEnabled),
   };
 }
 

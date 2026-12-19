@@ -853,7 +853,7 @@ window.__ModuleLoader__.load({
       const crLastRuns = crData.lastRuns || {};
       const dynamicRulesCatalog = status?.dynamicRulesCatalog || null;
       const unsafeProt = status?.unsafeActionProtection || null;
-      const pluginVersion = status?.pluginVersion || '0.5.3';
+      const pluginVersion = status?.pluginVersion || '0.6.0';
 
       const mcpInstalled = Boolean(tools['onec-lite']?.ok && tools['onec-bsl-mcp']?.ok);
       const bslInfo = status?.connected?.bslServer || {};

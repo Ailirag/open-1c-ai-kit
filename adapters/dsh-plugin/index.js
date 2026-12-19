@@ -1,4 +1,4 @@
-// Host half for @open-1c-ai/dsh-kit-manager v0.5.3 (zero external npm deps).
+// Host half for @open-1c-ai/dsh-kit-manager v0.6.0 (zero external npm deps).
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -66,8 +66,35 @@ import { EvidenceLedger, evaluateToolEvidence, writeEvidenceReceiptHtml } from '
 import { startNativeDshJob } from './native-job.js';
 import { installNetworkWorkspaceAclGuard } from './network-workspace-acl.js';
 import { parseExplicitLines, parseBslMethods } from './bsl-change-scope.js';
+import {
+  checkGitBuildCrGuard,
+  cloneOrSyncGitBuildRepo,
+  describeDeliveryModeForPrompt,
+  getGitBuildStatus,
+  isGitWorktreeOfRepo,
+  listGitBuilds,
+  normalizeGitBuildConfig,
+  packageGitBuildArtifact,
+  prepareGitBuildWorktree,
+  pruneOldGitBuilds,
+  pullGitBuildSource,
+  resolveDefaultBuildRoot,
+  resolveDeliveryContext,
+  scanLocalGitRepos,
+} from './git-build-manager.js';
+import {
+  CODE_LINKS_PROMPT,
+  CODE_LINKS_SECTION_NAME,
+  CODE_LINKS_SECTION_ORDER,
+  snapshotOnecSource,
+} from './onec-source-cache.js';
+import { applyPartialChangesToStand } from './partial-apply-manager.js';
 import { repairSessionHistories } from './session-history-repair.js';
 import { JobStatusThrottle } from './sandbox-hardening.js';
+import { buildBinaryArtifactsForGitBuild } from './stub-cf-builder.js';
+import { normalizeVanessaConfig } from './vanessa-defaults.js';
+import { resolveFeaturesDir, runVanessaTests } from './vanessa-runner.js';
+import { findIbcmdNear, runYaxunitTests } from './yaxunit-runner.js';
 import {
   DEFAULT_GUARDS_CONFIG,
   METADATA_XML_GUARD_MODES,
@@ -97,7 +124,7 @@ const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_KIT_ROOT = resolve(__dirname, '..', '..');
 
-export const PLUGIN_VERSION = '0.5.3';
+export const PLUGIN_VERSION = '0.6.0';
 export const name = '@open-1c-ai/dsh-kit-manager';
 export const inject = ['webServer'];
 
@@ -109,9 +136,16 @@ export const UNIVERSAL_1C_SYNTAX_POLICY = [
   '- **Проверка BSL (`onec_check_bsl`):** прогоняй сгенерированные сниппеты/запросы (`code`) и изменённые `.bsl` файлы (`path`) через локальный Rust `bsl-analyzer` до сдачи ответа.',
 ].join('\n');
 
+export const ENGINEERING_CYCLE_POLICY = [
+  '## Инженерный цикл разработки 1С (opt-in)',
+  '- **До кода:** зафиксируй границы изменений и контракты (скиллы `1c-minimal-change` / `1c-openspec-flow`), проверь все точки входа и перехваты CFE.',
+  '- **Реализация:** вноси минимальный обратимый diff без попутного рефакторинга; сначала воспроизводи дефект/контракт тестом (`onec_run_tests` / `onec_run_vanessa`).',
+  '- **Доказательная сдача:** не заявляй «готово» без свежего вывода `onec_check_bsl` (полный файл), `onec_check_xml_integrity`, `onec_git_build` / автотестов и акта `/receipt` после последней правки.',
+].join('\n');
+
 export const ONEC_TOOLS_MAP_BLOCK = [
   '## Карта инструментов 1С (open-1c-ai-kit)',
-  '- **DSH-инструменты (9):** `onec_check_bsl` (проверка `.bsl`/сниппетов/запросов через Rust `bsl-analyzer`), `onec_check_xml_integrity` (конфликты Git, missing/orphan и дубли UUID XML), `onec_parse_check_log` (разбор логов `CheckConfig`/`ibcmd`), `onec_build_artifact` (сборка/выгрузка `.epf`/`.erf`/`.cf`/`.cfe` через `ibcmd`/`1cv8`), `onec_cr_sandbox_sync` (двухбазовая песочница ХР База А <-> Git XML <-> База Б), `onec_cr_repo_ops` (операции Хранилища 1С), `onec_read_document` (офлайн-чтение `.docx`/`.xlsx`/`.pptx`/`.odt`/`.pdf`), `onec_kit_help` (живая zero-secret диагностика), `onec_kit_configure` (безопасная настройка рабочего места без секретов).',
+  '- **DSH-инструменты (13):** `onec_check_bsl` (проверка `.bsl`/сниппетов/запросов через Rust `bsl-analyzer`), `onec_check_xml_integrity` (конфликты Git, missing/orphan и дубли UUID XML), `onec_parse_check_log` (разбор логов `CheckConfig`/`ibcmd`), `onec_build_artifact` (сборка/выгрузка `.epf`/`.erf`/`.cf`/`.cfe` через `ibcmd`/`1cv8`), `onec_git_build` (режим «Локальный Git → build/»: worktree, `delta.cf` + `merge-settings.xml`, `.cfe`, `apply_partial`), `onec_run_tests` (прогон модульных тестов YAxUnit с JUnit XML), `onec_run_vanessa` (прогон BDD-сценариев Vanessa Automation, opt-in), `onec_source_snapshot` (локальная копия модуля из удалённого `onec_lite` для кликабельных `#L`-ссылок), `onec_cr_sandbox_sync` (двухбазовая песочница ХР База А <-> Git XML <-> База Б), `onec_cr_repo_ops` (операции Хранилища 1С), `onec_read_document` (офлайн-чтение `.docx`/`.xlsx`/`.pptx`/`.odt`/`.pdf`), `onec_kit_help` (живая zero-secret диагностика), `onec_kit_configure` (безопасная настройка рабочего места без секретов).',
   '- **MCP-серверы (3):** `onec_lite` (метаданные, `.hbk` справка, FTS5, перехваты, права), `onec_bsl` (`bsl_check_diff`, `bsl_check_snippet`, `bsl_scan_overrides`, `bsl_baseline_capture`, `bsl_doctor`), `onec_stand` (`stand_list`, `stand_health`, `stand_query`, `stand_exec_bsl`, `stand_eventlog_tail`, `stand_publish_odata`).',
   '- **Slash-команды:** `/help-1c`, `/receipt`, `/1c-mode`, `/cr-profile`, `/opsx-propose`, `/pii`, `/bsl-guard`.',
 ].join('\n');
@@ -165,11 +199,11 @@ const DEFAULT_ROLE_HARNESS_TOOLS = {
 
 const DEFAULT_ROLE_TOOLS = {
   'business-analyst': ['onec_lite', 'onec_read_document', 'onec_kit_help'],
-  'system-analyst': ['onec_lite', 'onec_stand', 'onec_read_document', 'onec_kit_help'],
-  architect: ['onec_lite', 'onec_bsl', 'onec_check_bsl', 'onec_read_document'],
-  developer: ['onec_lite', 'onec_bsl', 'onec_stand', 'onec_check_bsl', 'onec_check_xml_integrity', 'onec_build_artifact', 'onec_parse_check_log', 'onec_cr_sandbox_sync', 'onec_cr_repo_ops', 'onec_kit_help', 'onec_kit_configure'],
-  reviewer: ['onec_lite', 'onec_bsl', 'onec_check_bsl', 'onec_check_xml_integrity'],
-  qa: ['onec_lite', 'onec_stand', 'onec_check_bsl', 'onec_parse_check_log', 'onec_read_document'],
+  'system-analyst': ['onec_lite', 'onec_stand', 'onec_read_document', 'onec_source_snapshot', 'onec_kit_help'],
+  architect: ['onec_lite', 'onec_bsl', 'onec_check_bsl', 'onec_read_document', 'onec_source_snapshot'],
+  developer: ['onec_lite', 'onec_bsl', 'onec_stand', 'onec_source_snapshot', 'onec_check_bsl', 'onec_check_xml_integrity', 'onec_build_artifact', 'onec_git_build', 'onec_run_tests', 'onec_run_vanessa', 'onec_parse_check_log', 'onec_cr_sandbox_sync', 'onec_cr_repo_ops', 'onec_kit_help', 'onec_kit_configure'],
+  reviewer: ['onec_lite', 'onec_bsl', 'onec_check_bsl', 'onec_check_xml_integrity', 'onec_source_snapshot'],
+  qa: ['onec_lite', 'onec_stand', 'onec_check_bsl', 'onec_parse_check_log', 'onec_run_tests', 'onec_run_vanessa', 'onec_source_snapshot', 'onec_read_document'],
 };
 
 export function loadRolesCatalog(rolesJsonPath) {
@@ -3276,7 +3310,23 @@ export function apply(ctx, config = {}) {
   // System prompt context injection when 1C context is active
   let systemPromptRegistered = false;
   const registerSystemPrompt = (spSvc, ownerCtx = ctx) => {
-    if (systemPromptRegistered || typeof spSvc?.context !== 'function') return;
+    if (systemPromptRegistered) return;
+    if (typeof spSvc?.section === 'function') {
+      try {
+        const disposeSection = spSvc.section({
+          name: CODE_LINKS_SECTION_NAME,
+          order: CODE_LINKS_SECTION_ORDER,
+          interpolate: false,
+          text: CODE_LINKS_PROMPT,
+        });
+        if (typeof disposeSection === 'function' && typeof ownerCtx?.effect === 'function') {
+          ownerCtx.effect(() => disposeSection);
+        }
+      } catch {
+        // non-fatal if host does not accept static section
+      }
+    }
+    if (typeof spSvc?.context !== 'function') return;
     systemPromptRegistered = true;
     const dispose = spSvc.context((spInfo) => {
       const sid = String(spInfo?.sessionId || spInfo?.agent?.session?.id || 'default');
@@ -3285,10 +3335,15 @@ export function apply(ctx, config = {}) {
         return '';
       }
       const envLines = buildActiveEnvironmentLines();
+      const guardsNow = normalizeGuardsConfig(cachedUi.guards || {});
+      const deliveryLines = describeDeliveryModeForPrompt(
+        resolveDeliveryContext(buildCrRuntimeState(cachedUi, cachedStands).devKit),
+      );
       const blocks = [
         UNIVERSAL_1C_SYNTAX_POLICY,
         STAND_DATA_ACCESS_POLICY,
-        ...(envLines.length > 0 ? [envLines.join('\n')] : []),
+        ...(guardsNow.engineeringCycleEnabled ? [ENGINEERING_CYCLE_POLICY] : []),
+        ...([...envLines, ...deliveryLines].length > 0 ? [[...envLines, ...deliveryLines].join('\n')] : []),
         ONEC_TOOLS_MAP_BLOCK,
       ];
 
@@ -3412,6 +3467,22 @@ export function apply(ctx, config = {}) {
       };
     }
 
+    if (sec === 'git_build') {
+      const gb = normalizeGitBuildConfig(ui.gitBuild || {});
+      const delivery = resolveDeliveryContext(buildCrRuntimeState(ui, stands).devKit);
+      return {
+        ok: true,
+        section: 'git_build',
+        deliveryMode: delivery.mode,
+        strictGitBuild: delivery.strictGitBuild,
+        activeRepoId: gb.activeRepoId,
+        buildRoot: gb.buildRoot,
+        buildStubCf: gb.buildStubCf,
+        repos: gb.repos,
+        recentBuilds: listGitBuilds({ buildRoot: gb.buildRoot, limit: 10 }),
+      };
+    }
+
     const summary = {
       ok: true,
       section: sec,
@@ -3425,6 +3496,8 @@ export function apply(ctx, config = {}) {
       bslServer: { installed: bsl.installed, engine: bsl.engine, version: bsl.version || '' },
       standsCount: Object.keys(stands.stands || {}).length,
       defaultStand: stands.default || '',
+      deliveryMode: ui.deliveryMode || 'git_build',
+      gitBuildReposCount: normalizeGitBuildConfig(ui.gitBuild || {}).repos.length,
       crActiveProfile: cr.activeProfileId || '',
       crProfilesCount: cr.profiles.length,
       dynamicRulesCount: catalog.builtinCount + catalog.customCount,
@@ -3681,6 +3754,59 @@ export function apply(ctx, config = {}) {
       return { ok: true, action, count: platforms.length, platforms };
     }
 
+    if (action === 'set_delivery_mode') {
+      const patch = {};
+      if (args.deliveryMode !== undefined) {
+        const m = String(args.deliveryMode || '').trim().toLowerCase();
+        if (!['', 'git_build', 'cr_two_base'].includes(m)) {
+          return { ok: false, error: `Недопустимый deliveryMode: "${m}". Допустимы: git_build, cr_two_base.` };
+        }
+        patch.deliveryMode = m;
+      }
+      if (args.gitBuild && typeof args.gitBuild === 'object') {
+        patch.gitBuild = normalizeGitBuildConfig({ ...(ui.gitBuild || {}), ...args.gitBuild });
+      }
+      if (args.vanessa && typeof args.vanessa === 'object') {
+        patch.vanessa = normalizeVanessaConfig({ ...(ui.vanessa || {}), ...args.vanessa });
+      }
+      if (dryRun) {
+        return {
+          ok: true,
+          dryRun: true,
+          action,
+          deliveryMode: patch.deliveryMode ?? ui.deliveryMode ?? '',
+          gitBuild: patch.gitBuild ?? normalizeGitBuildConfig(ui.gitBuild || {}),
+          vanessa: patch.vanessa ?? normalizeVanessaConfig(ui.vanessa || {}),
+        };
+      }
+      const updated = await updateUiState(routes._kitUiStatePath, patch);
+      routes._notifyStateMutated();
+      return { ok: true, action, deliveryMode: updated.deliveryMode, gitBuild: updated.gitBuild, vanessa: updated.vanessa };
+    }
+
+    if (action === 'scan_git_repos' || action === 'scan_storesync_repos') {
+      const rootDir = String(args.rootDir || args.storesyncRoot || ui.gitBuild?.storesyncRoot || '').trim();
+      const scanned = scanLocalGitRepos(rootDir);
+      if (!scanned.ok) return { ...scanned, action };
+      if (dryRun) return { ...scanned, action, dryRun: true };
+      const curGb = normalizeGitBuildConfig(ui.gitBuild || {});
+      const byDir = new Map(curGb.repos.map((r) => [resolve(r.repoDir || '').toLowerCase(), r]));
+      const merged = [...curGb.repos];
+      for (const item of scanned.repos) {
+        const key = resolve(item.repoDir).toLowerCase();
+        if (!byDir.has(key)) merged.push(item);
+      }
+      const nextGb = normalizeGitBuildConfig({
+        ...curGb,
+        storesyncRoot: scanned.storesyncRoot,
+        repos: merged,
+        activeRepoId: curGb.activeRepoId || merged[0]?.id || '',
+      });
+      const updated = await updateUiState(routes._kitUiStatePath, { gitBuild: nextGb });
+      routes._notifyStateMutated();
+      return { ok: true, action, foundCount: scanned.repos.length, repos: updated.gitBuild.repos, activeRepoId: updated.gitBuild.activeRepoId };
+    }
+
     if (action === 'repair_session_history') {
       const targetSessionsDir = args.sessionsDir
         ? resolve(String(args.sessionsDir))
@@ -3698,7 +3824,7 @@ export function apply(ctx, config = {}) {
 
     return {
       ok: false,
-      error: `Неподдерживаемое действие onec_kit_configure: "${action}". Допустимы: set_scope, set_roles, set_guards, set_bsl_engine, set_dev_rules, upsert_workspace, set_active_workspace, remove_workspace, add_or_update_stand, check_stand, remove_stand, set_unsafe_action_protection, upsert_cr_profile, switch_cr_profile, remove_cr_profile, check_cr_profile, detect_platforms, repair_session_history.`,
+      error: `Неподдерживаемое действие onec_kit_configure: "${action}". Допустимы: set_scope, set_roles, set_guards, set_bsl_engine, set_dev_rules, upsert_workspace, set_active_workspace, remove_workspace, add_or_update_stand, check_stand, remove_stand, set_unsafe_action_protection, upsert_cr_profile, switch_cr_profile, remove_cr_profile, check_cr_profile, detect_platforms, set_delivery_mode, scan_git_repos, repair_session_history.`,
     };
   }
 
@@ -3909,7 +4035,7 @@ export function apply(ctx, config = {}) {
           properties: {
             section: {
               type: 'string',
-              enum: ['summary', 'full', 'stands', 'cr', 'skills', 'mcp'],
+              enum: ['summary', 'full', 'stands', 'cr', 'git_build', 'skills', 'mcp'],
               description: 'Diagnostic section (default: summary)',
             },
           },
@@ -3919,7 +4045,7 @@ export function apply(ctx, config = {}) {
 
       regBaseTool({
         name: 'onec_kit_configure',
-        description: 'Zero-secret interactive configuration tool for 1C AI Kit (scope, roles, guards, workspaces, stands, CR profiles, conf.cfg). Never accepts raw passwords/tokens.',
+        description: 'Zero-secret interactive configuration tool for 1C AI Kit (scope, roles, guards, delivery mode/gitBuild, workspaces, stands, CR profiles, conf.cfg). Never accepts raw passwords/tokens.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -3927,6 +4053,7 @@ export function apply(ctx, config = {}) {
               type: 'string',
               enum: [
                 'set_scope', 'set_roles', 'set_guards', 'set_bsl_engine', 'set_dev_rules',
+                'set_delivery_mode', 'scan_git_repos',
                 'upsert_workspace', 'set_active_workspace', 'remove_workspace',
                 'add_or_update_stand', 'check_stand', 'remove_stand',
                 'set_unsafe_action_protection',
@@ -4253,10 +4380,17 @@ export function apply(ctx, config = {}) {
               background: { type: 'boolean' },
               syncWaitSec: { type: 'number' },
               notifyStages: { type: 'boolean' },
+              userRequestedCr: { type: 'boolean' },
             },
             required: ['operation'],
           },
           execute: async (args, execCtx) => {
+            const gbGuard = checkGitBuildCrGuard(
+              buildCrRuntimeState(cachedUi, cachedStands).devKit,
+              'repo_ops',
+              args || {},
+            );
+            if (gbGuard) return gbGuard;
             const crEnabled = Boolean(normalizeGuardsConfig(cachedUi.guards || {}).crRepoEnabled);
             const preCheck = validateCrRepoOperation({
               ...(args || {}),
@@ -4307,17 +4441,465 @@ export function apply(ctx, config = {}) {
               background: { type: 'boolean' },
               notifyStages: { type: 'boolean' },
               dryRun: { type: 'boolean' },
+              userRequestedCr: { type: 'boolean' },
             },
             required: ['operation'],
           },
-          execute: async (args, execCtx) => routes._startOrRunCrOperation({
-            args: args || {},
-            sessionId: String(execCtx?.sessionId || execCtx?.agent?.session?.id || ''),
-            toolCallId: String(execCtx?.toolCallId || ''),
-            sessionCwd: String(execCtx?.cwd || execCtx?.agent?.cwd || ''),
-            signal: execCtx?.signal || null,
-            isRepoOp: false,
-          }),
+          execute: async (args, execCtx) => {
+            const gbGuard = checkGitBuildCrGuard(
+              buildCrRuntimeState(cachedUi, cachedStands).devKit,
+              'sandbox_sync',
+              args || {},
+            );
+            if (gbGuard) return gbGuard;
+            return routes._startOrRunCrOperation({
+              args: args || {},
+              sessionId: String(execCtx?.sessionId || execCtx?.agent?.session?.id || ''),
+              toolCallId: String(execCtx?.toolCallId || ''),
+              sessionCwd: String(execCtx?.cwd || execCtx?.agent?.cwd || ''),
+              signal: execCtx?.signal || null,
+              isRepoOp: false,
+            });
+          },
+        },
+        {
+          name: 'onec_source_snapshot',
+          description: 'Resolve or download a local cached copy of a 1C module from onec_lite so Markdown links with #L anchors open locally in chat.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              workspace: { type: 'string', description: 'onec_lite workspace name (defaults to active workspace)' },
+              path: { type: 'string', description: 'Relative module path from onec_lite (e.g. src/CommonModules/.../Ext/Module.bsl)' },
+              source: { type: 'string', description: 'Optional onec_lite source/extension name' },
+              kind: { type: 'string', description: 'Optional metadata kind when path is omitted' },
+              name: { type: 'string', description: 'Optional metadata object name when path is omitted' },
+              module: { type: 'string', description: 'Optional module type (Module, ObjectModule, ManagerModule, FormModule)' },
+              refresh: { type: 'boolean', description: 'Force fresh download bypassing cache TTL' },
+            },
+          },
+          execute: async (args) => {
+            const { ui, installBaseDir } = await routes._resolveInstallPaths();
+            const liteState = await readOnecLiteState(routes._onecLiteStatePath);
+            const wsName = String(args?.workspace || liteState.active || '').trim();
+            const wsEntry = wsName ? liteState.workspaces?.[wsName] : null;
+            const localRoot = ui.oneCLiteMode !== 'shared_http' && wsEntry?.root ? String(wsEntry.root) : null;
+            const cacheDir = join(installBaseDir || dirname(routes._kitUiStatePath), 'source-snapshots');
+
+            const callTool = async (toolName, toolArgs) => {
+              const invokeFn = tCtx.tools?.invoke || tCtx.tools?.call || tCtx.tools?.execute;
+              if (typeof invokeFn !== 'function') {
+                throw new Error('Инструмент MCP onec_lite недоступен в текущем хосте DSH (нет tools.invoke/call).');
+              }
+              const candidates = [`mcp__onec_lite__${toolName}`, `mcp__onec-lite__${toolName}`, `onec_lite.${toolName}`, toolName];
+              let lastErr = null;
+              for (const cand of candidates) {
+                try {
+                  return await invokeFn.call(tCtx.tools, cand, toolArgs);
+                } catch (err) {
+                  lastErr = err;
+                }
+              }
+              throw lastErr || new Error(`Не удалось вызвать MCP-инструмент onec_lite:${toolName}`);
+            };
+
+            return snapshotOnecSource(
+              { ...(args || {}), workspace: wsName },
+              { cacheDir, localRoot, callTool },
+            );
+          },
+        },
+        {
+          name: 'onec_git_build',
+          description: 'Local Git -> build/ delivery workflow for 1C: status, clone, pull (--ff-only), scan_repos, prepare_worktree, build (xml-delta + changes.patch + Stub-CF delta.cf + merge-settings.xml + .cfe + SHA-256 manifest), list_builds, prune_builds, and opt-in apply_partial into a dev stand.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              operation: {
+                type: 'string',
+                enum: ['status', 'clone', 'pull', 'scan_repos', 'prepare_worktree', 'build', 'list_builds', 'prune_builds', 'apply_partial'],
+              },
+              taskId: { type: 'string' },
+              repoId: { type: 'string' },
+              repoDir: { type: 'string' },
+              remoteUrl: { type: 'string' },
+              branch: { type: 'string' },
+              baseRef: { type: 'string' },
+              buildRoot: { type: 'string' },
+              buildDir: { type: 'string' },
+              rootDir: { type: 'string' },
+              artifactKind: { type: 'string', enum: ['patch_xml', 'stub_cf', 'epf', 'erf', 'cfe', 'cf'] },
+              extensionName: { type: 'string' },
+              allowBinaryCf: { type: 'boolean' },
+              buildStubCf: { type: 'boolean' },
+              skipAutoChecks: { type: 'boolean' },
+              strategy: { type: 'string', enum: ['ff_only', 'fetch_only'] },
+              standId: { type: 'string' },
+              updateDb: { type: 'boolean' },
+              maxAgeDays: { type: 'number' },
+              limit: { type: 'number' },
+              targetFiles: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['operation'],
+          },
+          execute: async (args, execCtx) => {
+            const op = String(args?.operation || '').trim().toLowerCase();
+            const { ui, installBaseDir, effStandsPath } = await routes._resolveInstallPaths();
+            const gb = normalizeGitBuildConfig(ui.gitBuild || {});
+            const selectedRepo = (args?.repoId ? gb.repos.find((r) => r.id === args.repoId) : null)
+              || gb.repos.find((r) => r.id === gb.activeRepoId)
+              || gb.repos[0]
+              || null;
+            const resolvedRepoDir = String(args?.repoDir || selectedRepo?.repoDir || gb.repoDir || cachedWsRoot || '').trim();
+            const resolvedBuildRoot = resolveDefaultBuildRoot(args?.buildRoot || gb.buildRoot);
+
+            if (op === 'scan_repos') {
+              return scanLocalGitRepos(String(args?.rootDir || gb.storesyncRoot || dirname(resolvedRepoDir || '.')));
+            }
+            if (op === 'status') {
+              return getGitBuildStatus({ repoDir: resolvedRepoDir, buildRoot: resolvedBuildRoot });
+            }
+            if (op === 'clone') {
+              return cloneOrSyncGitBuildRepo({
+                remoteUrl: String(args?.remoteUrl || selectedRepo?.remoteUrl || gb.remoteUrl || ''),
+                repoDir: resolvedRepoDir,
+                branch: String(args?.branch || selectedRepo?.branch || gb.branch || ''),
+                strategy: args?.strategy || 'ff_only',
+              });
+            }
+            if (op === 'pull') {
+              return pullGitBuildSource({
+                repoDir: resolvedRepoDir,
+                strategy: args?.strategy || 'ff_only',
+              });
+            }
+            if (op === 'prepare_worktree') {
+              return prepareGitBuildWorktree({
+                repoDir: resolvedRepoDir,
+                taskId: String(args?.taskId || ''),
+                baseRef: String(args?.baseRef || 'HEAD'),
+                worktreesRoot: join(resolvedBuildRoot, '_worktrees'),
+              });
+            }
+            if (op === 'list_builds') {
+              const items = listGitBuilds({
+                buildRoot: resolvedBuildRoot,
+                taskId: String(args?.taskId || ''),
+                limit: Number(args?.limit) || 20,
+              });
+              return { ok: true, buildRoot: resolvedBuildRoot, count: items.length, builds: items };
+            }
+            if (op === 'prune_builds') {
+              const pruned = pruneOldGitBuilds({
+                buildRoot: resolvedBuildRoot,
+                maxAgeDays: Number(args?.maxAgeDays) || 14,
+              });
+              return { ok: true, buildRoot: resolvedBuildRoot, ...pruned };
+            }
+            if (op === 'build') {
+              const platforms = await detectInstalledPlatforms(routes._programRoots);
+              const preferredEntry = selectPreferredPlatformEntry(platforms, ui.preferredPlatformVersion || '');
+              const chosenExe = resolvePreferred1cExecutable(platforms, {
+                preferredVersion: ui.preferredPlatformVersion || '',
+                explicitExe: ui.platformExe || '',
+              });
+              const ibcmdExe = chosenExe
+                ? findIbcmdNear(chosenExe)
+                : (preferredEntry?.path ? findIbcmdNear(join(preferredEntry.path, process.platform === 'win32' ? '1cv8.exe' : '1cv8')) : '');
+              const bslInfo = await inspectBslServer(ui.bslExe || '', installBaseDir, ui.bslEngine || 'auto');
+              const bslExe = bslInfo.engine === 'bsl-analyzer' && bslInfo.installed ? bslInfo.path : cachedBslPath;
+
+              const autoCheckRunner = async ({ deltaDir, hasXmlDelta, changedBslFiles }) => {
+                const checksOut = [];
+                const skippedOut = [];
+                const toggles = routes._getSessionToggles();
+                if (hasXmlDelta && changedBslFiles.length > 0 && toggles.rustBslEnabled) {
+                  const t0 = Date.now();
+                  const bslRes = await checkBslPathWithRustAnalyzer(deltaDir, {
+                    bslAnalyzerExe: bslExe,
+                    configurationRoot: resolvedRepoDir,
+                    getSessionToggles: () => routes._getSessionToggles(),
+                  });
+                  checksOut.push({
+                    name: 'bsl-analyzer',
+                    status: bslRes.skipped || bslRes.blocked ? 'UNVERIFIED' : (Number(bslRes.errorsCount || 0) === 0 ? 'PASS' : 'FAIL'),
+                    filesChecked: typeof bslRes.filesChecked === 'number' ? bslRes.filesChecked : 0,
+                    durationMs: Date.now() - t0,
+                    details: JSON.stringify({
+                      ok: bslRes.ok,
+                      errorsCount: bslRes.errorsCount,
+                      warningsCount: bslRes.warningsCount,
+                      errors: (bslRes.errors || []).slice(0, 30),
+                    }, null, 2),
+                  });
+                } else if (changedBslFiles.length > 0) {
+                  skippedOut.push('bsl-analyzer skipped (disabled for session or no xml-delta)');
+                }
+                if (hasXmlDelta) {
+                  const t0 = Date.now();
+                  const xmlRes = existsSync(join(deltaDir, 'Configuration.xml'))
+                    ? check1cXmlSourceIntegrity(deltaDir)
+                    : checkXmlUuidsFallback(deltaDir);
+                  checksOut.push({
+                    name: 'xml-integrity',
+                    status: xmlRes.ok ? 'PASS' : 'FAIL',
+                    durationMs: Date.now() - t0,
+                    details: JSON.stringify(xmlRes, null, 2),
+                  });
+                }
+                return { checks: checksOut, skippedChecks: skippedOut };
+              };
+
+              const binaryBuilder = async (binOpts) => buildBinaryArtifactsForGitBuild({
+                ...binOpts,
+                ibcmdExe,
+                platformVersion: preferredEntry?.version || ui.preferredPlatformVersion || '8.3.27',
+              });
+
+              return packageGitBuildArtifact({
+                taskId: String(args?.taskId || ''),
+                repoDir: resolvedRepoDir,
+                buildRoot: resolvedBuildRoot,
+                baseRef: String(args?.baseRef || ''),
+                artifactKind: String(args?.artifactKind || gb.defaultArtifactKind || 'patch_xml'),
+                extensionName: String(args?.extensionName || ''),
+                allowBinaryCf: Boolean(args?.allowBinaryCf),
+                buildStubCf: args?.buildStubCf !== undefined ? Boolean(args.buildStubCf) : gb.buildStubCf,
+                skipAutoChecks: Boolean(args?.skipAutoChecks),
+                autoCheckRunner,
+                binaryBuilder,
+                targetFiles: Array.isArray(args?.targetFiles) ? args.targetFiles : null,
+                platformVersion: preferredEntry?.version || ui.preferredPlatformVersion || '',
+              });
+            }
+            if (op === 'apply_partial') {
+              const standsReg = await readStandsRegistry(effStandsPath);
+              const wantedStandId = String(args?.standId || selectedRepo?.targetStandId || standsReg.default || '').trim();
+              const rawStand = wantedStandId ? standsReg.stands?.[wantedStandId] : null;
+              if (!rawStand) {
+                return { ok: false, code: 'STAND_NOT_FOUND', error: `Целевой dev-стенд «${wantedStandId || '(не задан)'}» не найден в stands.json.` };
+              }
+              const stand = {
+                id: wantedStandId,
+                name: rawStand.name || wantedStandId,
+                ...rawStand,
+                filePath: rawStand.file_path || rawStand.filePath || '',
+                authMode: rawStand.auth_mode === 'windows' ? 'os' : (rawStand.authMode || '1c'),
+              };
+              const pwdEnv = String(stand.password_env || '').trim();
+              const password = pwdEnv ? String(process.env[pwdEnv] || '') : '';
+              const platforms = await detectInstalledPlatforms(routes._programRoots);
+              const exePath = resolvePreferred1cExecutable(platforms, {
+                preferredVersion: stand.platform || ui.preferredPlatformVersion || '',
+                stand,
+                explicitExe: stand.platform ? '' : (ui.platformExe || ''),
+              });
+              let targetBuildDir = String(args?.buildDir || '').trim();
+              if (!targetBuildDir) {
+                const recent = listGitBuilds({ buildRoot: resolvedBuildRoot, taskId: String(args?.taskId || ''), limit: 1 });
+                targetBuildDir = recent[0]?.buildDir || '';
+              }
+              if (!targetBuildDir || !existsSync(join(targetBuildDir, 'manifest.json'))) {
+                return { ok: false, code: 'BUILD_MANIFEST_NOT_FOUND', error: `Не найден manifest.json сборки (${targetBuildDir || 'сначала выполните operation="build"'}).` };
+              }
+              const manifest = JSON.parse(readFileSync(join(targetBuildDir, 'manifest.json'), 'utf8'));
+              let expectedRepoDir = selectedRepo?.repoDir || '';
+              if (expectedRepoDir && manifest?.source?.repoDir && await isGitWorktreeOfRepo(manifest.source.repoDir, expectedRepoDir)) {
+                expectedRepoDir = manifest.source.repoDir;
+              }
+              return applyPartialChangesToStand({
+                repoDir: manifest?.source?.repoDir || resolvedRepoDir,
+                expectedRepoDir,
+                buildDir: targetBuildDir,
+                manifest,
+                stand,
+                password,
+                exePath,
+                updateDb: args?.updateDb !== false,
+              });
+            }
+            return { ok: false, error: `Неизвестная операция onec_git_build: "${op}".` };
+          },
+        },
+        {
+          name: 'onec_run_tests',
+          description: 'Run YAxUnit unit tests on a dev/test 1C infobase (never prod), optionally loading test extension, removing safe-mode flags via ibcmd/filecopy, and recording JUnit results into EvidenceLedger.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              standId: { type: 'string' },
+              extensions: { type: 'array', items: { type: 'string' } },
+              modules: { type: 'array', items: { type: 'string' } },
+              tests: { type: 'array', items: { type: 'string' } },
+              tags: { type: 'array', items: { type: 'string' } },
+              loadTestsFrom: { type: 'string' },
+              testsExtensionName: { type: 'string' },
+              yaxunitExtensionName: { type: 'string' },
+              installYaxunit: { type: 'boolean' },
+              yaxunitCfePath: { type: 'string' },
+              checkExtensions: { type: 'boolean' },
+              fixExtensionFlags: { type: 'boolean' },
+              extensionFlagsVia: { type: 'string', enum: ['auto', 'com'] },
+              timeoutSec: { type: 'number' },
+            },
+          },
+          execute: async (args, execCtx) => {
+            const sid = String(execCtx?.sessionId || execCtx?.agent?.session?.id || 'default');
+            const { ui, effStandsPath } = await routes._resolveInstallPaths();
+            const standsReg = await readStandsRegistry(effStandsPath);
+            const gb = normalizeGitBuildConfig(ui.gitBuild || {});
+            const activeRepo = gb.repos.find((r) => r.id === gb.activeRepoId) || gb.repos[0] || null;
+            const wantedStandId = String(
+              args?.standId
+              || (ui.deliveryMode === 'git_build' ? activeRepo?.targetStandId : '')
+              || standsReg.default
+              || '',
+            ).trim();
+            const rawStand = wantedStandId ? standsReg.stands?.[wantedStandId] : null;
+            if (!rawStand) {
+              return { ok: false, phase: 'stand', error: `Тестовый стенд «${wantedStandId || '(не задан)'}» не найден в stands.json.` };
+            }
+            const stand = {
+              id: wantedStandId,
+              name: rawStand.name || wantedStandId,
+              ...rawStand,
+              filePath: rawStand.file_path || rawStand.filePath || '',
+              authMode: rawStand.auth_mode === 'windows' ? 'os' : (rawStand.authMode || '1c'),
+            };
+            const pwdEnv = String(stand.password_env || '').trim();
+            const password = pwdEnv ? String(process.env[pwdEnv] || '') : '';
+            const platforms = await detectInstalledPlatforms(routes._programRoots);
+            const exePath = resolvePreferred1cExecutable(platforms, {
+              preferredVersion: stand.platform || ui.preferredPlatformVersion || '',
+              stand,
+              explicitExe: stand.platform ? '' : (ui.platformExe || ''),
+            });
+            const res = await runYaxunitTests({
+              exePath,
+              stand,
+              password,
+              extensions: args?.extensions,
+              modules: args?.modules,
+              tests: args?.tests,
+              tags: args?.tags,
+              loadTestsFrom: args?.loadTestsFrom || '',
+              testsExtensionName: args?.testsExtensionName || '',
+              yaxunitExtensionName: args?.yaxunitExtensionName || undefined,
+              installYaxunit: Boolean(args?.installYaxunit),
+              yaxunitCfePath: args?.yaxunitCfePath || '',
+              checkExtensions: args?.checkExtensions !== false,
+              fixExtensionFlags: Boolean(args?.fixExtensionFlags),
+              extensionFlagsVia: args?.extensionFlagsVia || 'auto',
+              timeoutSec: args?.timeoutSec,
+            });
+            const ev = evaluateToolEvidence('onec_run_tests', args || {}, res, {
+              sessionCwd: String(execCtx?.cwd || execCtx?.agent?.cwd || getPathResolveState().workspaceRoot || ''),
+            });
+            if (ev) routes._ledger.recordCheck(sid, ev);
+            return res;
+          },
+        },
+        {
+          name: 'onec_run_vanessa',
+          description: 'Run Vanessa Automation BDD (.feature) scenarios on a dev/test 1C infobase (opt-in via guards.vanessaTestsEnabled=true), checking conf.cfg DisableUnsafeActionProtection and recording JUnit results into EvidenceLedger.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              standId: { type: 'string' },
+              featuresDir: { type: 'string' },
+              tags: { type: 'array', items: { type: 'string' } },
+              excludeTags: { type: 'array', items: { type: 'string' } },
+              scenarios: { type: 'array', items: { type: 'string' } },
+              installVanessaExtension: { type: 'boolean' },
+              vanessaExtensionName: { type: 'string' },
+              requireVanessaExtension: { type: 'boolean' },
+              vanessaEpfPath: { type: 'string' },
+              vanessaExtensionCfePath: { type: 'string' },
+              testClientPort: { type: 'number' },
+              timeoutSec: { type: 'number' },
+            },
+          },
+          execute: async (args, execCtx) => {
+            const sid = String(execCtx?.sessionId || execCtx?.agent?.session?.id || 'default');
+            const { ui, effStandsPath } = await routes._resolveInstallPaths();
+            const guards = normalizeGuardsConfig(ui.guards || {});
+            if (!guards.vanessaTestsEnabled) {
+              return {
+                ok: false,
+                code: 'VANESSA_DISABLED',
+                error: 'Запуск Vanessa Automation отключён по умолчанию (guards.vanessaTestsEnabled=false).',
+                hint: 'Включите через onec_kit_configure(action="set_guards", vanessaTestsEnabled=true).',
+              };
+            }
+            const standsReg = await readStandsRegistry(effStandsPath);
+            const gb = normalizeGitBuildConfig(ui.gitBuild || {});
+            const activeRepo = gb.repos.find((r) => r.id === gb.activeRepoId) || gb.repos[0] || null;
+            const wantedStandId = String(
+              args?.standId
+              || (ui.deliveryMode === 'git_build' ? activeRepo?.targetStandId : '')
+              || standsReg.default
+              || '',
+            ).trim();
+            const rawStand = wantedStandId ? standsReg.stands?.[wantedStandId] : null;
+            if (!rawStand) {
+              return { ok: false, phase: 'stand', error: `Тестовый стенд «${wantedStandId || '(не задан)'}» не найден в stands.json.` };
+            }
+            const stand = {
+              id: wantedStandId,
+              name: rawStand.name || wantedStandId,
+              ...rawStand,
+              filePath: rawStand.file_path || rawStand.filePath || '',
+              authMode: rawStand.auth_mode === 'windows' ? 'os' : (rawStand.authMode || '1c'),
+            };
+            const pwdEnv = String(stand.password_env || '').trim();
+            const password = pwdEnv ? String(process.env[pwdEnv] || '') : '';
+            const platforms = await detectInstalledPlatforms(routes._programRoots);
+            const exePath = resolvePreferred1cExecutable(platforms, {
+              preferredVersion: stand.platform || ui.preferredPlatformVersion || '',
+              stand,
+              explicitExe: stand.platform ? '' : (ui.platformExe || ''),
+            });
+            const vaCfg = normalizeVanessaConfig(ui.vanessa || {});
+            const featuresDir = resolveFeaturesDir({
+              argDir: args?.featuresDir || '',
+              settingDir: vaCfg.vanessaFeaturesDir,
+              projectRoot: String(execCtx?.cwd || ui.projectRoot || cachedWsRoot || ''),
+            });
+            const confPath = resolveDefault1cClientConfPath(exePath ? dirname(exePath) : (platforms[0]?.path || ''));
+            const unsafeActionConf = inspect1cClientConfCfg(confPath);
+
+            const res = await runVanessaTests({
+              exePath,
+              stand,
+              password,
+              featuresDir,
+              tags: args?.tags,
+              excludeTags: args?.excludeTags,
+              scenarios: args?.scenarios,
+              installVanessaExtension: Boolean(args?.installVanessaExtension),
+              vanessaExtensionName: args?.vanessaExtensionName || vaCfg.vanessaExtensionName,
+              requireVanessaExtension: args?.requireVanessaExtension !== false,
+              epf: {
+                argPath: args?.vanessaEpfPath || '',
+                settingPath: vaCfg.vanessaEpfPath,
+                settingUrl: vaCfg.vanessaEpfUrl,
+                settingSha256: vaCfg.vanessaEpfSha256,
+              },
+              cfe: {
+                argPath: args?.vanessaExtensionCfePath || '',
+                settingPath: vaCfg.vanessaExtensionCfePath,
+                settingUrl: vaCfg.vanessaExtensionCfeUrl,
+                settingSha256: vaCfg.vanessaExtensionCfeSha256,
+              },
+              testClientPort: args?.testClientPort || vaCfg.vanessaTestClientPort,
+              timeoutSec: args?.timeoutSec,
+              unsafeActionConf,
+            });
+            const ev = evaluateToolEvidence('onec_run_vanessa', args || {}, res, {
+              sessionCwd: String(execCtx?.cwd || execCtx?.agent?.cwd || getPathResolveState().workspaceRoot || ''),
+            });
+            if (ev) routes._ledger.recordCheck(sid, ev);
+            return res;
+          },
         },
       ];
 
