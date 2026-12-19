@@ -148,6 +148,7 @@ export const ENGINEERING_CYCLE_POLICY = [
 export async function executeSyncAndApplyFlow(runSandboxOp, args = {}, onProgress = null) {
   onProgress?.({ stage: 'sync_workspace', stageLabel: 'Шаг 1/2: Выгрузка из Хранилища (sync_workspace)' });
   const syncRes = await runSandboxOp({ ...args, operation: 'sync_workspace' });
+  const syncDryRun = Boolean(args.dryRun === true || syncRes?.dryRun === true);
   if (!syncRes?.ok || syncRes?.inProgress) {
     if (syncRes?.inProgress) {
       return {
@@ -155,17 +156,23 @@ export async function executeSyncAndApplyFlow(runSandboxOp, args = {}, onProgres
         ok: true,
         inProgress: true,
         applyDevPending: true,
+        ...(syncDryRun ? { dryRun: true, baseBUpdated: false } : { baseBUpdated: false }),
         operation: 'sync_and_apply',
         syncResult: syncRes,
         summary: `${syncRes.summary || 'Выгрузка sync_workspace продолжается в фоне.'} Шаг apply_dev ещё НЕ выполнен — дождитесь завершения выгрузки (job_status), затем вызовите apply_dev.`,
       };
     }
-    return { ...syncRes, operation: 'sync_and_apply', syncResult: syncRes };
+    return {
+      ...syncRes,
+      ...(syncDryRun ? { dryRun: true, baseBUpdated: false } : { baseBUpdated: false }),
+      operation: 'sync_and_apply',
+      syncResult: syncRes,
+    };
   }
   const applyFullImport = Boolean(args.fullImport || syncRes.initialFullDump);
   onProgress?.({ stage: 'apply_dev', stageLabel: 'Шаг 2/2: Заливка в Базу Б (apply_dev)' });
   const applyRes = await runSandboxOp({ ...args, operation: 'apply_dev', fullImport: applyFullImport });
-  const isDryRun = Boolean(args.dryRun === true || syncRes?.dryRun === true || applyRes?.dryRun === true);
+  const isDryRun = Boolean(syncDryRun || applyRes?.dryRun === true);
   const applySkipped = Boolean(applyRes?.skipped);
   if (isDryRun) {
     return {
@@ -199,10 +206,14 @@ export async function executeSyncAndApplyFlow(runSandboxOp, args = {}, onProgres
 }
 
 export function mapBslCheckToBuildCheck(bslRes = {}, durationMs = 0) {
-  const errorsCount = Number(bslRes?.errorsCount || 0);
-  const failed = errorsCount > 0 || bslRes?.ok === false;
+  const rawErrorsCount = bslRes?.errorsCount;
+  const hasValidErrorsCount = typeof rawErrorsCount === 'number' && Number.isInteger(rawErrorsCount) && rawErrorsCount >= 0;
+  const errorsCount = hasValidErrorsCount ? rawErrorsCount : null;
+  const failed = (hasValidErrorsCount && errorsCount > 0) || bslRes?.ok === false;
   const explicitlyVerified = Boolean(
-    bslRes?.verified === true
+    hasValidErrorsCount
+    && errorsCount === 0
+    && bslRes?.verified === true
     && !bslRes?.skipped
     && !bslRes?.blocked
     && !bslRes?.bslCheckDegraded
@@ -213,11 +224,11 @@ export function mapBslCheckToBuildCheck(bslRes = {}, durationMs = 0) {
     name: 'bsl-analyzer',
     status,
     verified: explicitlyVerified && !failed,
-    filesChecked: typeof bslRes?.filesChecked === 'number' ? bslRes.filesChecked : 0,
+    filesChecked: typeof bslRes?.filesChecked === 'number' && Number.isInteger(bslRes.filesChecked) && bslRes.filesChecked >= 0 ? bslRes.filesChecked : 0,
     durationMs,
     details: JSON.stringify({
       ok: bslRes?.ok,
-      verified: bslRes?.verified === true,
+      verified: explicitlyVerified && !failed,
       bslCheckDegraded: Boolean(bslRes?.bslCheckDegraded),
       errorsCount,
       warningsCount: bslRes?.warningsCount,

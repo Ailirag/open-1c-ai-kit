@@ -2301,6 +2301,40 @@ export async function executeCrSandboxSync({
       }
     }
 
+    if (args.dryRun === true) {
+      const rawDryBindings = Array.isArray(crConn.bindings) && crConn.bindings.length > 0
+        ? crConn.bindings.filter((b) => b && b.enabled !== false)
+        : [{ id: 'cf', kind: 'cf', extensionName: '', subdir: crConn.workspaceLayout === 'multi_root' ? 'src/cf' : '', workspaceDir: '' }];
+      const reqDryTargets = Array.isArray(args.targets)
+        ? args.targets.map((t) => String(t || '').trim().toLowerCase()).filter(Boolean)
+        : [];
+      const dryBindings = reqDryTargets.length > 0
+        ? rawDryBindings.filter((b) => reqDryTargets.includes(b.id.toLowerCase()) || (b.extensionName && reqDryTargets.includes(b.extensionName.toLowerCase())))
+        : rawDryBindings;
+      if (dryBindings.length === 0) {
+        return { ok: false, dryRun: true, operation: op, profile: resolvedProfile, error: 'Не найдено ни одной привязки Хранилища для синхронизации (targets).' };
+      }
+      const orderedDryBindings = [
+        ...dryBindings.filter((b) => b.kind === 'cf'),
+        ...dryBindings.filter((b) => b.kind === 'cfe'),
+      ];
+      return {
+        ok: true,
+        dryRun: true,
+        operation: op,
+        profile: resolvedProfile,
+        workspaceDir: absWorkspace,
+        baseBranch,
+        plannedBindings: orderedDryBindings.map((b) => ({
+          id: b.id,
+          kind: b.kind,
+          extensionName: b.extensionName || '',
+          subdir: b.subdir || '',
+        })),
+        summary: `[DRY-RUN] Выгрузка из Хранилища (sync_workspace) не выполнялась: запланировано привязок=${orderedDryBindings.length}, каталог=${absWorkspace}.`,
+      };
+    }
+
     const existingActive = findActiveJobForWorkspace(absWorkspace, { processChecker });
     if (['running', 'starting'].includes(existingActive?.record?.status) && existingActive.alive) {
       const ev = evaluateJobProgress(existingActive.record, { processChecker, stallThresholdSec: args.stallThresholdSec || 300 });
@@ -2373,24 +2407,6 @@ export async function executeCrSandboxSync({
       ...syncBindings.filter((b) => b.kind === 'cf'),
       ...syncBindings.filter((b) => b.kind === 'cfe'),
     ];
-
-    if (args.dryRun === true) {
-      return {
-        ok: true,
-        dryRun: true,
-        operation: op,
-        profile: resolvedProfile,
-        workspaceDir: absWorkspace,
-        baseBranch,
-        plannedBindings: orderedSyncBindings.map((b) => ({
-          id: b.id,
-          kind: b.kind,
-          extensionName: b.extensionName || '',
-          subdir: b.subdir || '',
-        })),
-        summary: `[DRY-RUN] Выгрузка из Хранилища (sync_workspace) не выполнялась: запланировано привязок=${orderedSyncBindings.length}, каталог=${absWorkspace}.`,
-      };
-    }
 
     if (!existsSync(absWorkspace)) {
       mkdirSync(absWorkspace, { recursive: true });

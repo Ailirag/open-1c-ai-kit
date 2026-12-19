@@ -209,12 +209,13 @@ export async function applyPartialChangesToStand({
     ? manifest.fileHashes
     : null;
   const hashKeys = fileHashes ? Object.keys(fileHashes).sort() : [];
-  if (!fileHashes || hashKeys.length === 0) {
+  const expectedAggSha = typeof manifest?.xmlDeltaSha256 === 'string' ? manifest.xmlDeltaSha256.trim().toLowerCase() : '';
+  if (!fileHashes || hashKeys.length === 0 || !/^[0-9a-f]{64}$/.test(expectedAggSha)) {
     return {
       ok: false,
       code: 'MANIFEST_HASHES_MISSING',
       standId: stand.id,
-      error: 'В manifest.json сборки отсутствует обязательная карта хешей fileHashes. Пересоберите пакет через onec_git_build(operation="build").',
+      error: 'В manifest.json сборки отсутствуют обязательные поля целостности fileHashes / xmlDeltaSha256. Пересоберите пакет через onec_git_build(operation="build").',
     };
   }
 
@@ -252,18 +253,17 @@ export async function applyPartialChangesToStand({
     for (const f of ext.files || []) {
       verifySnapshotFile(f);
     }
-    // 3. Disk -> Manifest: reject any unexpected/injected file inside the extension snapshot directory.
-    for (const relInExt of collectFilesRecursive(ext.snapshotExtDir)) {
-      const relUnderDelta = relative(deltaRoot, join(ext.snapshotExtDir, relInExt)).replace(/\\/g, '/');
-      verifySnapshotFile(relUnderDelta);
-    }
   }
-  // 4. Aggregate xmlDeltaSha256 check when present in manifest.
-  if (missingSnapshotFiles.length === 0 && mismatchedSnapshotFiles.length === 0 && typeof manifest?.xmlDeltaSha256 === 'string' && manifest.xmlDeltaSha256.trim()) {
+  // 3. Disk -> Manifest: enumerate EVERY file on disk inside deltaRoot (mainConfig + extensions + root) to reject any unexpected/injected file.
+  for (const relOnDisk of collectFilesRecursive(deltaRoot)) {
+    verifySnapshotFile(relOnDisk);
+  }
+  // 4. Mandatory aggregate xmlDeltaSha256 verification.
+  if (missingSnapshotFiles.length === 0 && mismatchedSnapshotFiles.length === 0) {
     const digestLines = hashKeys.map((k) => `${k}\0${String(fileHashes[k]).trim().toLowerCase()}\n`).join('');
     const computedAgg = createHash('sha256').update(digestLines, 'utf8').digest('hex');
-    if (computedAgg !== manifest.xmlDeltaSha256.trim().toLowerCase()) {
-      mismatchedSnapshotFiles.push({ file: 'xml-delta (aggregate)', expected: manifest.xmlDeltaSha256.trim().toLowerCase(), actual: computedAgg });
+    if (computedAgg !== expectedAggSha) {
+      mismatchedSnapshotFiles.push({ file: 'xml-delta (aggregate)', expected: expectedAggSha, actual: computedAgg });
     }
   }
   if (missingSnapshotFiles.length > 0) {

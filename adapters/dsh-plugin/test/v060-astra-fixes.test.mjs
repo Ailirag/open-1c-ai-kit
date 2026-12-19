@@ -547,7 +547,7 @@ test('Astra fix P1-10 & P1-11: git diff failure, per-file SHA-256 snapshot tampe
     assert.equal(tampered.code, 'SNAPSHOT_HASH_MISMATCH');
     assert.equal(spawnCount, 0);
 
-    // Missing manifest.fileHashes must fail closed (MANIFEST_HASHES_MISSING)
+    // Missing manifest.fileHashes OR missing xmlDeltaSha256 must fail closed (MANIFEST_HASHES_MISSING)
     const noHashes = await applyPartialChangesToStand({
       repoDir,
       expectedRepoDir: repoDir,
@@ -559,6 +559,37 @@ test('Astra fix P1-10 & P1-11: git diff failure, per-file SHA-256 snapshot tampe
     });
     assert.equal(noHashes.ok, false);
     assert.equal(noHashes.code, 'MANIFEST_HASHES_MISSING');
+
+    const noAggSha = await applyPartialChangesToStand({
+      repoDir,
+      expectedRepoDir: repoDir,
+      buildDir: built.buildDir,
+      manifest: { ...built.manifest, xmlDeltaSha256: '' },
+      stand,
+      exePath: '1cv8.exe',
+      spawnFn: createFakeSpawn(() => { spawnCount += 1; return { code: 0 }; }),
+    });
+    assert.equal(noAggSha.ok, false);
+    assert.equal(noAggSha.code, 'MANIFEST_HASHES_MISSING');
+
+    // Injecting an unexpected mainConfig file into xml-delta/src/ must fail with SNAPSHOT_HASH_MISMATCH
+    const injectedMain = join(built.buildDir, 'artifact', 'xml-delta', 'src', 'CommonModules', 'Injected', 'Ext', 'Module.bsl');
+    mkdirSync(dirname(injectedMain), { recursive: true });
+    writeFileSync(injectedMain, '// injected\n', 'utf8');
+    // Restore origContent on snapFile so only the injected file triggers mismatch
+    writeFileSync(snapFile, origContent, 'utf8');
+    const injectedRes = await applyPartialChangesToStand({
+      repoDir,
+      expectedRepoDir: repoDir,
+      buildDir: built.buildDir,
+      manifest: built.manifest,
+      stand,
+      exePath: '1cv8.exe',
+      spawnFn: createFakeSpawn(() => { spawnCount += 1; return { code: 0 }; }),
+    });
+    assert.equal(injectedRes.ok, false);
+    assert.equal(injectedRes.code, 'SNAPSHOT_HASH_MISMATCH');
+    rmSync(join(built.buildDir, 'artifact', 'xml-delta', 'src', 'CommonModules', 'Injected'), { recursive: true, force: true });
 
     // Deleting an unchanged file inside a full extension snapshot must fail with SNAPSHOT_FILE_MISSING!
     mkdirSync(join(repoDir, 'extensions', 'ExtA', 'CommonModules', 'Unchanged', 'Ext'), { recursive: true });
@@ -627,6 +658,19 @@ test('Astra fix P1-09: degraded or missing-verified BSL fallback maps to UNVERIF
     errors: [],
   }, 45);
   assert.equal(missingVerified.status, 'UNVERIFIED', 'missing verified flag must NOT map to PASS');
+
+  for (const badErrCount of ['unknown', -1, NaN, undefined]) {
+    const badCnt = mapBslCheckToBuildCheck({
+      ok: true,
+      verified: true,
+      filesChecked: 3,
+      errorsCount: badErrCount,
+      warningsCount: 0,
+      errors: [],
+    }, 45);
+    assert.equal(badCnt.status, 'UNVERIFIED', `malformed errorsCount=${String(badErrCount)} must map to UNVERIFIED`);
+    assert.equal(badCnt.verified, false);
+  }
 
   const verifiedPass = mapBslCheckToBuildCheck({
     ok: true,
@@ -714,5 +758,10 @@ test('Astra fix P1-03 + dryRun: executeSyncAndApplyFlow propagates initialFullDu
   assert.equal(resDry.dryRun, true);
   assert.equal(resDry.baseBUpdated, false);
   assert.match(resDry.summary, /\[DRY-RUN\]/);
+
+  const resDryFail = await executeSyncAndApplyFlow(async () => ({ ok: false, error: 'boom' }), { profileId: 'p1', dryRun: true });
+  assert.equal(resDryFail.ok, false);
+  assert.equal(resDryFail.dryRun, true);
+  assert.equal(resDryFail.baseBUpdated, false);
 });
 
