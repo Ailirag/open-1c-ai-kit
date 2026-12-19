@@ -330,15 +330,33 @@ def install_dsh_plugin(
     method = "none"
     pnpm_bin = _find_pnpm(dsh_profile_dir) if use_pnpm else None
     if pnpm_bin:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [pnpm_bin, "install", "--offline", "--ignore-scripts"],
             cwd=str(dsh_profile_dir),
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
         )
-        if proc.returncode == 0 and (link_path / "package.json").exists():
-            method = "pnpm"
+        try:
+            proc.communicate(timeout=180)
+            if proc.returncode == 0 and (link_path / "package.json").exists():
+                method = "pnpm"
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            else:
+                proc.kill()
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
 
     if method == "none":
         if not allow_junction:

@@ -7,6 +7,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { writeLockedFile } from './file-acl.js';
+import { withInfobaseWriteLock } from './infobase-lock.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -671,6 +672,16 @@ export async function build1cExternalArtifact({
   let paramFile = '';
   const logFile = join(tmpdir(), `onec-build-${Date.now()}-${randomBytes(4).toString('hex')}.log`);
 
+  const standFileCheck = String(stand?.file_path || stand?.filePath || '').trim();
+  const standServerCheck = String(stand?.server || '').trim();
+  const standRefCheck = String(stand?.ref || '').trim();
+  const isMutatingStandOp = Boolean(
+    stand
+    && (standFileCheck || (standServerCheck && standRefCheck))
+    && (normAction === 'compile_cf' || normAction === 'compile_cfe'),
+  );
+
+  const runBuildCore = async () => {
   try {
     const standFile = String(stand?.file_path || stand?.filePath || '').trim();
     const standServer = String(stand?.server || '').trim();
@@ -880,6 +891,17 @@ export async function build1cExternalArtifact({
     if (ibcmdDataDir) await rm(ibcmdDataDir, { recursive: true, force: true }).catch(() => {});
     if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
+  }; // end runBuildCore
+
+  if (isMutatingStandOp) {
+    return withInfobaseWriteLock(
+      standFileCheck
+        ? { kind: 'file', filePath: resolve(standFileCheck) }
+        : { kind: 'server', server: standServerCheck, ref: standRefCheck },
+      runBuildCore,
+    );
+  }
+  return runBuildCore();
 }
 
 export const DEFAULT_UNSAFE_ACTION_PROTECTION_REGEX = '.*(test|dev|daily|copy|preprod|mini|smoke|sandbox|temp|onec-temp).*';

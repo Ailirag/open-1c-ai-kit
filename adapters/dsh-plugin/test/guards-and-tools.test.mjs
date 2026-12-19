@@ -440,15 +440,18 @@ test('onec-guards: BOM/CRLF, Search Guard, Support Guard 0/1/2 + pre-execute den
     loop.recordResult('s1', 'read_file', { path: 'a.bsl' }, { ok: true, content: [{ text: 'found' }] });
     assert.equal(loop.checkBeforeCall('s1', 'read_file', { path: 'a.bsl' }), null);
 
-    // 4. Post-Compact restore (files + skills)
+    // 4. Post-Compact restore (compact manifest <= 3.5 KB: file paths + BSL method names + skills, no full file dump)
     const trackedFile = join(sandbox, 'Test.bsl');
-    await writeFile(trackedFile, 'Процедура Восстановить()\r\nКонецПроцедуры', 'utf8');
+    await writeFile(trackedFile, 'Процедура Восстановить()\r\n\tСекретнаяСтрокаТела = 1;\r\nКонецПроцедуры', 'utf8');
     const compact = new PostCompactTracker();
     compact.recordFile('s1', trackedFile);
     compact.recordSkill('s1', '1c-implement-feature');
     compact.markCompacted('s1');
     const restored = compact.consumeRestoreContext('s1');
-    assert.match(restored, /Процедура Восстановить/);
+    assert.match(restored, /Test\.bsl/);
+    assert.match(restored, /Восстановить/);
+    assert.doesNotMatch(restored, /СекретнаяСтрокаТела/, 'compact manifest must NOT dump raw file bodies');
+    assert.ok(Buffer.byteLength(restored, 'utf8') <= 3500);
     assert.match(restored, /1c-implement-feature/);
     assert.equal(compact.consumeRestoreContext('s1'), '');
     assert.ok(COMPACTION_1C_DIRECTIVE.includes('UUID'));

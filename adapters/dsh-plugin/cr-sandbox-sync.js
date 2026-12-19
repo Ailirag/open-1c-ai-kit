@@ -16,8 +16,12 @@ import {
 import {
   checkDiskHeadroom,
   classify1cOperationError,
+  isBaseBWriteBlocked,
+  recordDeliveryState,
+  resetBaseBIntegrityLock,
   validateConfigDumpInfo,
 } from './sandbox-hardening.js';
+import { getPhysicalInfobaseKey, withInfobaseWriteLock } from './infobase-lock.js';
 import {
   CR_UPDATE_TIMEOUT_SEC,
   detectCrFailureInOutput,
@@ -845,7 +849,7 @@ function writeSyncMeta(workspaceDir, meta) {
 
 export function readCrSandboxState(workspaceDir) {
   const stPath = join(workspaceDir, '.git', 'onec-cr-state.json');
-  const empty = { baseCrVersions: {}, lockedByUs: {}, baseAOccupiedBySlot: null };
+  const empty = { baseCrVersions: {}, lockedByUs: {}, baseAOccupiedBySlot: null, deliveryLedger: {} };
   if (!existsSync(stPath)) return empty;
   try {
     const parsed = JSON.parse(readFileSync(stPath, 'utf8'));
@@ -853,6 +857,7 @@ export function readCrSandboxState(workspaceDir) {
       baseCrVersions: parsed?.baseCrVersions && typeof parsed.baseCrVersions === 'object' ? parsed.baseCrVersions : {},
       lockedByUs: parsed?.lockedByUs && typeof parsed.lockedByUs === 'object' ? parsed.lockedByUs : {},
       baseAOccupiedBySlot: parsed?.baseAOccupiedBySlot && typeof parsed.baseAOccupiedBySlot === 'object' ? parsed.baseAOccupiedBySlot : null,
+      deliveryLedger: parsed?.deliveryLedger && typeof parsed.deliveryLedger === 'object' ? parsed.deliveryLedger : {},
     };
   } catch {
     return empty;
@@ -869,6 +874,9 @@ export function writeCrSandboxState(workspaceDir, patchOrFull) {
     baseAOccupiedBySlot: patchOrFull && 'baseAOccupiedBySlot' in patchOrFull
       ? patchOrFull.baseAOccupiedBySlot
       : current.baseAOccupiedBySlot,
+    deliveryLedger: patchOrFull && 'deliveryLedger' in patchOrFull
+      ? (patchOrFull.deliveryLedger && typeof patchOrFull.deliveryLedger === 'object' ? patchOrFull.deliveryLedger : {})
+      : current.deliveryLedger,
     updatedAt: new Date().toISOString(),
   };
   writeFileSync(join(gitDir, 'onec-cr-state.json'), `${JSON.stringify(next, null, 2)}\n`, 'utf8');
@@ -2794,6 +2802,52 @@ export async function executeCrSandboxSync({
     }
 
     const absWorkspace = resolve(workspaceDir);
+    const baseBTargetDescriptor = isFileBaseB
+      ? { kind: 'file', filePath: distinctCheck.devBasePath }
+      : {
+          kind: 'server',
+          server: distinctCheck.devBaseServer || distinctCheck.devBaseDbServer || '',
+          ref: distinctCheck.devBaseRef || distinctCheck.devBaseDbName || '',
+        };
+    const baseBKey = getPhysicalInfobaseKey(baseBTargetDescriptor) || distinctCheck.targetLabel || 'default';
+    if (existsSync(join(absWorkspace, '.git'))) {
+      const sbState = readCrSandboxState(absWorkspace);
+      if (args.resetIntegrityLock === true) {
+        const cleared = resetBaseBIntegrityLock(sbState.deliveryLedger, baseBKey);
+        writeCrSandboxState(absWorkspace, { deliveryLedger: cleared });
+      } else {
+        const integrityBlock = isBaseBWriteBlocked(sbState.deliveryLedger, baseBKey);
+        if (integrityBlock.blocked && !args.fullImport) {
+          return {
+            ok: false,
+            operation: op,
+            profile: resolvedProfile,
+            code: 'DB_INTEGRITY_ERROR',
+            integrityLocked: true,
+            targetLabel: distinctCheck.targetLabel,
+            error: `Запись в Базу Б («${distinctCheck.targetLabel}») заблокирована после ошибки целостности конфигурации (${integrityBlock.reason}). Проверьте/восстановите ИБ и передайте resetIntegrityLock: true или выполните полную загрузку (fullImport: true).`,
+          };
+        }
+      }
+    }
+
+    const persistDeliveryUpdate = (bindingId, stage, { integrityBroken = false, error = '' } = {}) => {
+      if (!existsSync(join(absWorkspace, '.git'))) return;
+      try {
+        const cur = readCrSandboxState(absWorkspace);
+        const nextLedger = recordDeliveryState(cur.deliveryLedger, {
+          baseBKey,
+          bindingId: bindingId || 'cf',
+          stage,
+          integrityBroken,
+          error,
+        });
+        writeCrSandboxState(absWorkspace, { deliveryLedger: nextLedger });
+      } catch {
+        // non-fatal ledger write
+      }
+    };
+
     if (!args.skipDiskPreflight) {
       const minFreeGb = Number.isFinite(Number(args.minFreeGb)) ? Number(args.minFreeGb) : (args.fullImport ? 6 : 2);
       const diskCheck = checkDiskHeadroom([
@@ -2933,6 +2987,7 @@ export async function executeCrSandboxSync({
       }
     }
 
+    const runApplyDevCriticalSection = async () => {
     // --- 3A. Server Base B via 1cv8 DESIGNER ---
     if (!isFileBaseB && applyEngine === 'designer') {
       let safeSrv = '';
@@ -3009,6 +3064,10 @@ export async function executeCrSandboxSync({
             const locked = isFileLockErrorText(rawErr);
             const needsFullImport = step.stage === 'load-files' && !fullImport && ONEC_LOAD_ERROR_RX.test(rawErr);
             const failure = onecFailureFields(rawErr);
+            const classifiedErr = classify1cOperationError(rawErr);
+            if (classifiedErr.stopFurtherWrites) {
+              persistDeliveryUpdate(grp.binding.id, 'failed', { integrityBroken: true, error: rawErr });
+            }
             const isUpdateDb = step.stage === 'update-db';
             const stageNote = isUpdateDb
               ? '\nЗагрузка XML в Базу Б прошла, упала реструктуризация. Повторите только её: onec_cr_sandbox_sync({ operation: "apply_dev", resumeFrom: "update-db"' + (fullImport ? ', fullImport: true' : '') + ' }).'
@@ -3040,6 +3099,9 @@ export async function executeCrSandboxSync({
         }
       }
       const elapsedMs = Date.now() - startedAt;
+      for (const grp of applyGroups) {
+        persistDeliveryUpdate(grp.binding.id, runUpdateDb ? 'appliedToDb' : 'loadedToEditor');
+      }
       return {
         ok: true,
         operation: op,
@@ -3277,6 +3339,9 @@ export async function executeCrSandboxSync({
         });
       }
       const elapsedMs = Date.now() - startedAt;
+      for (const grp of applyGroups) {
+        persistDeliveryUpdate(grp.binding.id, args.apply !== false ? 'appliedToDb' : 'loadedToEditor');
+      }
       return {
         ok: true,
         operation: op,
@@ -3315,6 +3380,10 @@ export async function executeCrSandboxSync({
       const failure = needsConfirmation
         ? { errorCode: 'designer_fallback_needs_confirmation', retryable: true, hint: 'Повторите apply_dev с allowDesignerFallback: true, если готовы ждать загрузку Конфигуратором; либо восстановите Базу Б с той же конфигурацией, что в XML.' }
         : onecFailureFields(rawErr, err?.onecCode || '');
+      const classifiedErr = classify1cOperationError(info.haystack || rawErr);
+      if (classifiedErr.stopFurtherWrites) {
+        persistDeliveryUpdate(applyProgress.binding?.id || 'cf', 'failed', { integrityBroken: true, error: rawErr });
+      }
       const failedBinding = applyProgress.binding;
       const failedExt = failedBinding?.extensionName || '';
       const whereText = failedBinding
@@ -3353,6 +3422,26 @@ export async function executeCrSandboxSync({
     } finally {
       removeTempPathRobust(tmpDataDir);
     }
+    }; // end runApplyDevCriticalSection
+
+    if (args.skipInfobaseLock === true || args.dryRun === true) {
+      return runApplyDevCriticalSection();
+    }
+    const lockRes = await withInfobaseWriteLock(
+      baseBTargetDescriptor,
+      runApplyDevCriticalSection,
+      args.lockRoot ? { lockRoot: String(args.lockRoot) } : {},
+    );
+    if (lockRes && lockRes.ok === false && (lockRes.code === 'IB_WRITE_LOCKED' || lockRes.code === 'IB_LOCK_FS_ERROR')) {
+      return {
+        ...lockRes,
+        operation: op,
+        profile: resolvedProfile,
+        lockedByProcess: lockRes.code === 'IB_WRITE_LOCKED',
+        targetLabel: distinctCheck.targetLabel,
+      };
+    }
+    return lockRes;
   }
 
   // --- 3C. PULL_FROM_DEV (База Б -> XML working tree, без автокоммита) ---

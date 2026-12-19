@@ -1,4 +1,4 @@
-// Host half for @open-1c-ai/dsh-kit-manager v0.5.2 (zero external npm deps).
+// Host half for @open-1c-ai/dsh-kit-manager v0.5.3 (zero external npm deps).
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -64,15 +64,20 @@ import { cleanupStaleWorkbenchTempEntries, executeCrSandboxSync } from './cr-san
 import { readOfficeOrPdfDocument } from './document-reader.js';
 import { EvidenceLedger, evaluateToolEvidence, writeEvidenceReceiptHtml } from './evidence-receipt.js';
 import { startNativeDshJob } from './native-job.js';
+import { installNetworkWorkspaceAclGuard } from './network-workspace-acl.js';
+import { parseExplicitLines, parseBslMethods } from './bsl-change-scope.js';
+import { repairSessionHistories } from './session-history-repair.js';
 import { JobStatusThrottle } from './sandbox-hardening.js';
 import {
   DEFAULT_GUARDS_CONFIG,
+  METADATA_XML_GUARD_MODES,
   check1cXmlSourceIntegrity as checkXmlUuidsFallback,
   checkBslOrQuerySnippet,
   checkBslPathWithRustAnalyzer,
   detectOnecWorkspace,
   installOnecGuards,
   normalizeGuardsConfig,
+  normalizeMetadataXmlGuardMode,
 } from './onec-guards.js';
 import { installPiiGuardMiddleware } from './pii-guard.js';
 import {
@@ -92,7 +97,7 @@ const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_KIT_ROOT = resolve(__dirname, '..', '..');
 
-export const PLUGIN_VERSION = '0.5.2';
+export const PLUGIN_VERSION = '0.5.3';
 export const name = '@open-1c-ai/dsh-kit-manager';
 export const inject = ['webServer'];
 
@@ -143,9 +148,15 @@ const COMPACTION_GROUP = {
   ],
 };
 
+export const STAND_DATA_ACCESS_POLICY = [
+  '## Политика доступа к данным ИБ 1С',
+  '- **НЕ запускай ad-hoc скрипты через `V83.COMConnector` или `1cv8 /Execute` для чтения данных справочников/документов/регистров из shell.**',
+  '- Для запросов к живым данным стенда используй профильные инструменты `onec_stand` (`stand_list`, `stand_query`, `stand_eventlog_tail`, `stand_exec_bsl` с `rollback=true`) или OData-публикацию стенда.',
+].join('\n');
+
 const DEFAULT_ROLE_HARNESS_TOOLS = {
-  'business-analyst': ['files', 'search', 'skills', 'ask-user', 'todo', 'present'],
-  'system-analyst': ['files', 'search', 'skills', 'ask-user', 'todo', 'present'],
+  'business-analyst': ['shell', 'files', 'search', 'skills', 'ask-user', 'todo', 'present'],
+  'system-analyst': ['shell', 'files', 'search', 'skills', 'ask-user', 'todo', 'present'],
   architect: ['shell', 'files', 'search', 'skills', 'ask-user', 'todo', 'web', 'present'],
   developer: ['shell', 'files', 'search', 'jobs', 'skills', 'ask-user', 'todo', 'web', 'present'],
   reviewer: ['shell', 'files', 'search', 'skills', 'ask-user', 'todo', 'web', 'present'],
@@ -3195,6 +3206,21 @@ export function apply(ctx, config = {}) {
     liteState: cachedLiteState,
   }).active;
 
+  const resolveSessionRoleDecision = (info = {}) => {
+    const active = isOnecActiveFor(info);
+    if (!active) {
+      return { isOnecActive: false, role: null, sessionPresetId: '' };
+    }
+    const catalog = loadRolesCatalog(routes._rolesJsonPath);
+    const selectedKeys = Array.isArray(cachedUi.roles) && cachedUi.roles.length > 0
+      ? cachedUi.roles.map((r) => String(r || '').trim()).filter(Boolean)
+      : ['developer'];
+    const primaryKey = selectedKeys[0] || 'developer';
+    const role = catalog.find((r) => r.key === primaryKey || r.presetId === primaryKey) || catalog[0] || null;
+    const sessionPresetId = String(info?.agent?.presetId || info?.presetId || '').trim();
+    return { isOnecActive: true, role, sessionPresetId };
+  };
+
   const guardsHandle = installOnecGuards(ctx, {
     getGuardsConfig: () => normalizeGuardsConfig(cachedUi.guards || {}),
     getWorkspaceRoot: () => cachedWsRoot,
@@ -3204,10 +3230,19 @@ export function apply(ctx, config = {}) {
     getLocalRulesDir: () => String(cachedUi.globalRules?.localDir || ''),
     getBslAnalyzerPath: () => cachedBslPath,
     getSessionToggles: () => routes._getSessionToggles(),
+    hasActiveBackgroundJobs: () => routes._listCrBgJobs().some((j) => j.inProgress),
     isOnecContextActive: (info) => isOnecActiveFor(info),
+    resolveSessionContext: (info) => resolveSessionRoleDecision(info),
     onFileModified: (sid, filePath) => routes._ledger.recordModifiedFile(sid, filePath),
   });
   routes._setDynamicRulesCatalogProvider(() => guardsHandle.inspectCatalog());
+
+  const networkAclGuard = installNetworkWorkspaceAclGuard(ctx, {
+    resolveWorkspaceRoot: () => cachedWsRoot || String(cachedUi.projectRoot || ''),
+  });
+  if (typeof ctx?.effect === 'function' && typeof networkAclGuard?.dispose === 'function') {
+    ctx.effect(() => () => networkAclGuard.dispose());
+  }
 
   const piiHandle = installPiiGuardMiddleware(ctx, {
     isEnabled: () => Boolean(normalizeGuardsConfig(cachedUi.guards || {}).piiFilterEnabled),
@@ -3252,6 +3287,7 @@ export function apply(ctx, config = {}) {
       const envLines = buildActiveEnvironmentLines();
       const blocks = [
         UNIVERSAL_1C_SYNTAX_POLICY,
+        STAND_DATA_ACCESS_POLICY,
         ...(envLines.length > 0 ? [envLines.join('\n')] : []),
         ONEC_TOOLS_MAP_BLOCK,
       ];
@@ -3474,7 +3510,22 @@ export function apply(ctx, config = {}) {
       const allowedKeys = Object.keys(DEFAULT_GUARDS_CONFIG);
       const filtered = {};
       for (const k of allowedKeys) {
-        if (gPatch[k] !== undefined) filtered[k] = Boolean(gPatch[k]);
+        if (gPatch[k] === undefined) continue;
+        if (k === 'metadataXmlGuard') {
+          if (typeof gPatch[k] === 'string') {
+            const cleanMode = gPatch[k].trim().toLowerCase();
+            if (!METADATA_XML_GUARD_MODES.has(cleanMode)) {
+              return { ok: false, error: `Недопустимый режим metadataXmlGuard: "${gPatch[k]}". Допустимы: off, warn, deny.` };
+            }
+            filtered[k] = cleanMode;
+          } else if (typeof gPatch[k] === 'boolean') {
+            filtered[k] = normalizeMetadataXmlGuardMode(gPatch[k]);
+          } else {
+            return { ok: false, error: 'Недопустимый тип для metadataXmlGuard. Ожидается "off", "warn" или "deny".' };
+          }
+        } else {
+          filtered[k] = Boolean(gPatch[k]);
+        }
       }
       const preview = normalizeGuardsConfig({ ...(ui.guards || {}), ...filtered });
       if (dryRun) return { ok: true, dryRun: true, action, guards: preview };
@@ -3630,9 +3681,24 @@ export function apply(ctx, config = {}) {
       return { ok: true, action, count: platforms.length, platforms };
     }
 
+    if (action === 'repair_session_history') {
+      const targetSessionsDir = args.sessionsDir
+        ? resolve(String(args.sessionsDir))
+        : join(routes._dshProfileDir || join(homedir(), '.dsh', 'profiles', 'desktop'), 'sessions');
+      const effDryRun = args.dryRun !== undefined ? Boolean(args.dryRun) : true;
+      const backupDir = args.backupDir ? resolve(String(args.backupDir)) : '';
+      const res = await repairSessionHistories({
+        root: targetSessionsDir,
+        dryRun: effDryRun,
+        ...(backupDir ? { backupDir } : {}),
+        ...(args.sessionId ? { sessionId: String(args.sessionId) } : {}),
+      });
+      return { ...res, action, sessionsDir: targetSessionsDir };
+    }
+
     return {
       ok: false,
-      error: `Неподдерживаемое действие onec_kit_configure: "${action}". Допустимы: set_scope, set_roles, set_guards, set_bsl_engine, set_dev_rules, upsert_workspace, set_active_workspace, remove_workspace, add_or_update_stand, check_stand, remove_stand, set_unsafe_action_protection, upsert_cr_profile, switch_cr_profile, remove_cr_profile, check_cr_profile, detect_platforms.`,
+      error: `Неподдерживаемое действие onec_kit_configure: "${action}". Допустимы: set_scope, set_roles, set_guards, set_bsl_engine, set_dev_rules, upsert_workspace, set_active_workspace, remove_workspace, add_or_update_stand, check_stand, remove_stand, set_unsafe_action_protection, upsert_cr_profile, switch_cr_profile, remove_cr_profile, check_cr_profile, detect_platforms, repair_session_history.`,
     };
   }
 
@@ -3747,6 +3813,24 @@ export function apply(ctx, config = {}) {
             // non-fatal preset registration error
           }
         }
+
+        // Keep DSH default preset synchronized when user explicitly switches primary 1C role
+        if (!isOff && Array.isArray(cachedUi.roles) && cachedUi.roles.length > 0) {
+          const primaryKey = String(cachedUi.roles[0] || '').trim();
+          const primaryRole = roles.find((r) => r.key === primaryKey || r.presetId === primaryKey);
+          const currentDefault = readDefaultPresetId();
+          if (primaryRole && currentDefault && currentDefault.startsWith('open-1c-') && currentDefault !== primaryRole.presetId) {
+            try {
+              if (typeof presetSvc.setDefault === 'function') {
+                presetSvc.setDefault(primaryRole.presetId);
+              } else if ('selectedDefault' in presetSvc) {
+                presetSvc.selectedDefault = primaryRole.presetId;
+              }
+            } catch {
+              // ignore read-only preset service
+            }
+          }
+        }
       };
 
       syncRolePresets();
@@ -3847,7 +3931,7 @@ export function apply(ctx, config = {}) {
                 'add_or_update_stand', 'check_stand', 'remove_stand',
                 'set_unsafe_action_protection',
                 'upsert_cr_profile', 'switch_cr_profile', 'remove_cr_profile', 'check_cr_profile',
-                'detect_platforms',
+                'detect_platforms', 'repair_session_history',
               ],
             },
             dryRun: { type: 'boolean' },
@@ -3868,6 +3952,9 @@ export function apply(ctx, config = {}) {
               path: { type: 'string', description: 'Path to .bsl file, root .xml, or directory' },
               code: { type: 'string', description: 'Standalone BSL or 1C query snippet' },
               mode: { type: 'string', enum: ['auto', 'bsl', 'query'] },
+              scope: { type: 'string', enum: ['full', 'method', 'changed'], description: 'Filter diagnostics to full file, touched methods, or changed lines' },
+              lines: { type: 'string', description: 'Optional 1-based line ranges when scope is method/changed (e.g. "10-25,42")' },
+              compact: { type: 'boolean', description: 'Compact diagnostics list (max 20 items)' },
               allowFullConfig: { type: 'boolean' },
               includeHints: { type: 'boolean' },
             },
@@ -3915,9 +4002,48 @@ export function apply(ctx, config = {}) {
                   warnings: [],
                 });
               }
+              const requestedScope = ['full', 'method', 'changed'].includes(String(args.scope || '').toLowerCase())
+                ? String(args.scope).toLowerCase()
+                : 'full';
+              let resolvedChangeScope = null;
+              if (requestedScope !== 'full') {
+                const explicitSet = parseExplicitLines(args.lines);
+                if (explicitSet.size > 0) {
+                  let touchedMethodRanges = [];
+                  let touchedMethodNames = [];
+                  if (existsSync(rp.path)) {
+                    try {
+                      const srcText = readFileSync(rp.path, 'utf8');
+                      const methods = parseBslMethods(srcText);
+                      const touched = methods.filter((m) => {
+                        for (const ln of explicitSet) {
+                          if (ln >= m.startLine && ln <= m.endLine) return true;
+                        }
+                        return false;
+                      });
+                      touchedMethodRanges = touched.map((m) => ({ startLine: m.startLine, endLine: m.endLine, name: m.name }));
+                      touchedMethodNames = touched.map((m) => m.name);
+                    } catch { /* ignore */ }
+                  }
+                  resolvedChangeScope = {
+                    mode: requestedScope,
+                    changedLines: explicitSet,
+                    touchedMethodRanges,
+                    touchedMethodNames,
+                  };
+                } else {
+                  const lastRec = guardsHandle.trackers?.getLastChangeScope?.(sid, rp.path);
+                  if (lastRec?.changeScope) {
+                    resolvedChangeScope = lastRec.changeScope;
+                  }
+                }
+              }
               rawRes = await checkBslPathWithRustAnalyzer(rp.path, {
                 allowFullConfig: Boolean(args.allowFullConfig),
                 includeHints: Boolean(args.includeHints),
+                scopeMode: resolvedChangeScope ? requestedScope : 'full',
+                changeScope: resolvedChangeScope,
+                compact: Boolean(args.compact),
                 bslAnalyzerExe: bslExe,
                 configurationRoot: cachedWsRoot,
                 getSessionToggles: () => routes._getSessionToggles(),

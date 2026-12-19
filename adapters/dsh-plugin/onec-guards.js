@@ -12,6 +12,7 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -21,6 +22,12 @@ import { basename, dirname, extname, isAbsolute, join, parse as parsePath, relat
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { inflateRawSync, inflateSync } from 'node:zlib';
+import {
+  computeBslChangeScope,
+  filterDiagnosticsByScope,
+  isSyntaxFatalDiagnostic,
+  reconstructProspectiveBslContent as reconstructProspectiveBslContentPure,
+} from './bsl-change-scope.js';
 import { createLlmStreamOptionsScope } from './llm-stream-options.js';
 
 const execFileAsync = promisify(execFile);
@@ -57,6 +64,8 @@ export const COMPACTION_1C_DIRECTIVE = [
   '- текущие результаты проверок (bsl-analyzer, CheckConfig, JUnit/автотесты) и незавершённые шаги.',
 ].join('\n');
 
+export const METADATA_XML_GUARD_MODES = new Set(['off', 'warn', 'deny']);
+
 export const DEFAULT_GUARDS_CONFIG = Object.freeze({
   bomCrlf: true,
   searchGuard: true,
@@ -64,10 +73,21 @@ export const DEFAULT_GUARDS_CONFIG = Object.freeze({
   toolLoopGuard: true,
   supportGuard: true,
   dynamicRules: true,
+  metadataXmlGuard: 'warn',
   rejectInvalidBsl: false,
   piiFilterEnabled: false,
   crRepoEnabled: false,
 });
+
+export function normalizeMetadataXmlGuardMode(raw, fallback = DEFAULT_GUARDS_CONFIG.metadataXmlGuard) {
+  if (raw === false) return 'off';
+  if (raw === true) return 'warn';
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (METADATA_XML_GUARD_MODES.has(clean)) return clean;
+  }
+  return METADATA_XML_GUARD_MODES.has(fallback) ? fallback : 'warn';
+}
 
 export function normalizeGuardsConfig(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
@@ -80,6 +100,9 @@ export function normalizeGuardsConfig(raw = {}) {
   const dynamicRules = src.dynamicRules !== undefined
     ? Boolean(src.dynamicRules)
     : (src.streamRules !== undefined ? Boolean(src.streamRules) : DEFAULT_GUARDS_CONFIG.dynamicRules);
+  const metadataXmlGuard = src.metadataXmlGuard !== undefined
+    ? normalizeMetadataXmlGuardMode(src.metadataXmlGuard, DEFAULT_GUARDS_CONFIG.metadataXmlGuard)
+    : DEFAULT_GUARDS_CONFIG.metadataXmlGuard;
   return {
     bomCrlf,
     searchGuard: src.searchGuard !== undefined ? Boolean(src.searchGuard) : DEFAULT_GUARDS_CONFIG.searchGuard,
@@ -87,6 +110,7 @@ export function normalizeGuardsConfig(raw = {}) {
     toolLoopGuard,
     supportGuard: src.supportGuard !== undefined ? Boolean(src.supportGuard) : DEFAULT_GUARDS_CONFIG.supportGuard,
     dynamicRules,
+    metadataXmlGuard,
     rejectInvalidBsl: Boolean(src.rejectInvalidBsl),
     piiFilterEnabled: Boolean(src.piiFilterEnabled),
     crRepoEnabled: Boolean(src.crRepoEnabled),
@@ -1064,11 +1088,146 @@ export function check1cXmlSourceIntegrity(sourceDir, { maxFiles = 20000 } = {}) 
 }
 
 // ============================================================================
-// P-04: Tool Loop Guard (3-strike SHA-256 breaker with call + result hash)
+// P-04: Tool Loop Guard (full SHA-256 + FileRevertGuard + ToolRepeatGuard + active-jobs lenient mode)
 // ============================================================================
+
+const VOLATILE_RESULT_KEYS = new Set([
+  'timestamp',
+  'durationMs',
+  'elapsedMs',
+  'elapsedSec',
+  'requestId',
+  'generatedAt',
+  'checkedAt',
+  'startedAt',
+  'finishedAt',
+  'lastActivityAt',
+  'pid',
+]);
+
+const BSL_METHOD_START_RE = /^\s*(?:(?:Асинх|Async)\s+)?(?:Процедура|Функция|Procedure|Function)\s+([A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*)\s*\(/i;
+const BSL_METHOD_END_RE = /^\s*(?:КонецПроцедуры|КонецФункции|EndProcedure|EndFunction)(?![A-Za-zА-Яа-яЁё0-9_])/i;
+
+/**
+ * Extract procedure/function names from BSL text using Cyrillic-safe boundaries.
+ * Never dumps file bodies; returns at most `limit` unique method names.
+ */
+export function extractBslMethodNames(text, { limit = 5 } = {}) {
+  const src = String(text || '').replace(/^\uFEFF/, '');
+  if (!src) return [];
+  const names = [];
+  const seen = new Set();
+  const lines = src.split(/\r?\n/);
+  for (const line of lines) {
+    if (BSL_METHOD_END_RE.test(line)) continue;
+    const m = BSL_METHOD_START_RE.exec(line);
+    if (m && m[1]) {
+      const name = m[1];
+      const key = name.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        names.push(name);
+        if (names.length >= limit) break;
+      }
+    }
+  }
+  return names;
+}
+
+function normalizeTextForRevertHash(text) {
+  return String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+}
+
+export function hashNormalizedText(text) {
+  return createHash('sha256').update(normalizeTextForRevertHash(text)).digest('hex');
+}
+
+function normalizePollingSummary(text) {
+  return String(text || '')
+    .replace(/\(\s*\d+\s*с(?=[,\s)])/gi, '(ELAPSED_SEC')
+    .replace(/\bза\s+\d+\s*с\b/gi, 'за ELAPSED_SEC');
+}
+
+function canonicalJson(value, { stripVolatile = false, isPollingPayload = false } = {}, seen = new WeakSet()) {
+  if (value === null || value === undefined) return 'null';
+  const t = typeof value;
+  if (t === 'boolean' || t === 'number' || t === 'string') return JSON.stringify(value);
+  if (t === 'bigint') return JSON.stringify(String(value));
+  if (t !== 'object') return JSON.stringify(String(value));
+  if (seen.has(value)) return '"[Circular]"';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => canonicalJson(item, { stripVolatile, isPollingPayload }, seen)).join(',')}]`;
+    }
+    const polling = isPollingPayload || Boolean(value.inProgress === true || value.status === 'in_progress');
+    const keys = Object.keys(value).sort();
+    const parts = [];
+    for (const k of keys) {
+      if (stripVolatile && VOLATILE_RESULT_KEYS.has(k)) continue;
+      let v = value[k];
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+      if (stripVolatile && polling && k === 'summary' && typeof v === 'string') {
+        v = normalizePollingSummary(v);
+      }
+      parts.push(`${JSON.stringify(k)}:${canonicalJson(v, { stripVolatile, isPollingPayload: polling }, seen)}`);
+    }
+    return `{${parts.join(',')}}`;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function normalizeStructuredTextForHash(text) {
+  const raw = String(text || '');
+  const trimmed = raw.trim();
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') {
+        return canonicalJson(parsed, { stripVolatile: true });
+      }
+    } catch {
+      // not valid JSON — hash verbatim
+    }
+  }
+  return raw;
+}
+
+function isPollingOrReadTool(toolName, args) {
+  const lower = typeof toolName === 'string' ? toolName.toLowerCase() : '';
+  if (!lower) return false;
+  if (READ_TOOL_NAMES.has(lower)) return true;
+  if (lower === 'onec_cr_repo_ops' || lower === 'onec_cr_sandbox_sync') {
+    const rawOp = typeof args?.operation === 'string'
+      ? args.operation
+      : (typeof args?.action === 'string' ? args.action : '');
+    const op = rawOp.toLowerCase();
+    if (op === 'job_status' || op === 'status' || op === 'list_jobs' || op === 'logs') return true;
+  }
+  if (/status|poll|list_jobs|job_status/i.test(lower)) return true;
+  return false;
+}
+
+function truncateUtf8Bytes(text, maxBytes) {
+  const str = String(text || '');
+  if (Buffer.byteLength(str, 'utf8') <= maxBytes) return str;
+  let lo = 0;
+  let hi = str.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (Buffer.byteLength(str.slice(0, mid), 'utf8') <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return str.slice(0, lo);
+}
 
 export class ToolLoopTracker {
   #sessions = new Map();
+  #fileHashHistory = new Map(); // sessionId -> Map<lowerPath, { hashes: string[], revertCount: number }>
   #threshold;
 
   constructor({ threshold = 3 } = {}) {
@@ -1078,7 +1237,7 @@ export class ToolLoopTracker {
   static hashCall(toolName, args) {
     let serialized = '';
     try {
-      serialized = JSON.stringify(args ?? {});
+      serialized = canonicalJson(args ?? {});
     } catch {
       serialized = String(args ?? '');
     }
@@ -1086,57 +1245,238 @@ export class ToolLoopTracker {
   }
 
   static hashResult(result) {
-    const isErr = Boolean(result?.isError || result?.ok === false);
+    const isErr = Boolean(result?.isError || result?.ok === false || result?.value?.ok === false);
     let text = '';
-    if (Array.isArray(result?.content)) {
-      text = result.content.map((c) => c?.text || '').join('\n').slice(0, 600);
-    } else if (typeof result?.error === 'string') {
-      text = result.error.slice(0, 600);
-    } else if (result?.error?.message) {
-      text = String(result.error.message).slice(0, 600);
-    } else {
+    if (result && typeof result === 'object' && result.value !== undefined) {
       try {
-        text = JSON.stringify(result ?? '').slice(0, 600);
+        text = typeof result.value === 'string'
+          ? normalizeStructuredTextForHash(result.value)
+          : canonicalJson(result.value, { stripVolatile: true });
+      } catch {
+        text = String(result.value ?? '');
+      }
+    } else if (Array.isArray(result?.content)) {
+      text = result.content.map((c) => normalizeStructuredTextForHash(c?.text || '')).join('\n');
+    } else if (typeof result?.error === 'string') {
+      text = result.error;
+    } else if (result?.error?.message) {
+      text = String(result.error.message);
+    } else if (result && typeof result === 'object') {
+      try {
+        text = canonicalJson(result, { stripVolatile: true });
       } catch {
         text = '';
       }
+    } else {
+      text = String(result ?? '');
     }
     return createHash('sha256').update(`${isErr ? 'ERR' : 'OK'}::${text}`).digest('hex').slice(0, 20);
   }
 
-  checkBeforeCall(sessionId, toolName, args) {
+  #getSessionFiles(sessionId) {
     const sid = String(sessionId || 'default');
+    if (!this.#fileHashHistory.has(sid)) {
+      this.#fileHashHistory.set(sid, new Map());
+    }
+    return this.#fileHashHistory.get(sid);
+  }
+
+  #normFileKey(filePath) {
+    const clean = String(filePath || '').trim();
+    if (!clean) return '';
+    try {
+      return resolve(clean).toLowerCase();
+    } catch {
+      return clean.toLowerCase();
+    }
+  }
+
+  recordFileWriteHash(sessionId, filePath, sha256) {
+    const key = this.#normFileKey(filePath);
+    const hash = String(sha256 || '').trim();
+    if (!key || !hash) return null;
+    const filesMap = this.#getSessionFiles(sessionId);
+    let entry = filesMap.get(key);
+    if (!entry) {
+      entry = { hashes: [], revertCount: 0 };
+      filesMap.set(key, entry);
+    }
+    const lastHash = entry.hashes.length > 0 ? entry.hashes[entry.hashes.length - 1] : '';
+    if (lastHash === hash) {
+      return entry; // no-op write of same content
+    }
+    if (entry.hashes.includes(hash)) {
+      entry.revertCount += 1;
+    } else {
+      // Brand-new content C breaks oscillation and resets revert count
+      entry.revertCount = 0;
+    }
+    entry.hashes.push(hash);
+    if (entry.hashes.length > 20) {
+      entry.hashes = entry.hashes.slice(-20);
+    }
+    return entry;
+  }
+
+  #computeProspectiveWriteSha(toolName, args, targetPath) {
+    const lower = typeof toolName === 'string' ? toolName.toLowerCase() : '';
+    if (lower === 'write' || lower === 'write_file' || lower === 'create_file') {
+      const content = args?.content ?? args?.text ?? args?.CodeContent;
+      if (typeof content === 'string') {
+        return hashNormalizedText(content);
+      }
+    }
+    if ((lower === 'edit' || lower === 'edit_file' || lower === 'replace_file_content') && targetPath && existsSync(targetPath)) {
+      const oldStr = args?.old_string ?? args?.oldString ?? args?.oldText ?? args?.TargetContent;
+      const newStr = args?.new_string ?? args?.newString ?? args?.newText ?? args?.ReplacementContent;
+      if (typeof oldStr === 'string' && oldStr.length > 0 && typeof newStr === 'string') {
+        try {
+          const curNorm = normalizeTextForRevertHash(readFileSync(targetPath, 'utf8'));
+          const oldNorm = normalizeTextForRevertHash(oldStr);
+          const newNorm = normalizeTextForRevertHash(newStr);
+          const idx = curNorm.indexOf(oldNorm);
+          if (idx >= 0) {
+            const next = (args?.replace_all || args?.AllowMultiple)
+              ? curNorm.split(oldNorm).join(newNorm)
+              : `${curNorm.slice(0, idx)}${newNorm}${curNorm.slice(idx + oldNorm.length)}`;
+            return hashNormalizedText(next);
+          }
+        } catch {
+          // ignore unreadable file
+        }
+      }
+    }
+    return '';
+  }
+
+  checkBeforeCall(sessionId, toolName, args, opts = {}) {
+    const sid = String(sessionId || 'default');
+    const lowerName = typeof toolName === 'string' ? toolName.toLowerCase() : '';
+    const hasActiveBg = Boolean(opts?.hasActiveBackgroundJobs);
+
+    // 1. FileRevertGuard: block reverting back to an already-seen hash after 3 reverts (allow brand-new content C)
+    let deferredRevertWarn = null;
+    if (WRITE_TOOL_NAMES.has(lowerName)) {
+      const rawTarget = opts?.targetPath ?? args?.path ?? args?.file_path ?? args?.filePath ?? args?.TargetFile;
+      const targetPath = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+      const key = this.#normFileKey(targetPath);
+      if (key) {
+        const entry = this.#fileHashHistory.get(sid)?.get(key);
+        if (entry && entry.revertCount >= 3) {
+          const prospectiveSha = (typeof opts?.prospectiveSha256 === 'string' ? opts.prospectiveSha256.trim() : '')
+            || this.#computeProspectiveWriteSha(lowerName, args, targetPath);
+          if (!prospectiveSha) {
+            deferredRevertWarn = {
+              blocked: false,
+              warn: true,
+              kind: 'file_revert_warn',
+              count: entry.revertCount,
+              reason: `[File Revert Guard] Файл «${basename(targetPath)}» уже откатывался ${entry.revertCount} раз(а); убедись, что патч вносит новое исправление, а не повторяет старую версию.`,
+            };
+          } else if (entry.hashes.includes(prospectiveSha)) {
+            return {
+              blocked: true,
+              kind: 'file_revert',
+              count: entry.revertCount,
+              reason: `[File Revert Guard] Зафиксировано ${entry.revertCount} откатов содержимого файла «${basename(targetPath)}» (цикл A→B→A→B). Повторный возврат к старой версии заблокирован; напиши новое исправление или смени подход.`,
+            };
+          }
+        }
+      }
+    }
+
     const st = this.#sessions.get(sid);
-    if (!st) return null;
+    if (!st) return deferredRevertWarn;
     const callHash = ToolLoopTracker.hashCall(toolName, args);
+
+    // 2. Consecutive identical calls
     if (st.lastCallHash === callHash && st.consecutiveCount >= this.#threshold) {
+      if (hasActiveBg && isPollingOrReadTool(toolName, args) && st.consecutiveCount < 10) {
+        return {
+          blocked: false,
+          warn: true,
+          kind: 'active_bg_poll',
+          count: st.consecutiveCount,
+          reason: `[Tool Loop Guard] В сессии выполняется фоновая задача 1С: повтор «${toolName}» (${st.consecutiveCount}x) пропущен в щадящем режиме.`,
+        };
+      }
       return {
         blocked: true,
+        kind: 'consecutive_loop',
         count: st.consecutiveCount,
         reason: `[Tool Loop Guard] Зафиксировано зацикливание: инструмент «${toolName}» вызван с идентичными параметрами уже ${st.consecutiveCount} раза подряд с тем же результатом/ошибкой. Останови повторение, смени подход или уточни задачу у пользователя.`,
       };
     }
-    return null;
+
+    // 3. ToolRepeatGuard: non-consecutive 2-step cycle A -> B -> A -> B -> next A without progress
+    const hist = Array.isArray(st.history) ? st.history : [];
+    if (hist.length >= 4) {
+      const h1 = hist[hist.length - 4];
+      const h2 = hist[hist.length - 3];
+      const h3 = hist[hist.length - 2];
+      const h4 = hist[hist.length - 1];
+      if (
+        h1.callHash === h3.callHash
+        && h1.resultHash === h3.resultHash
+        && h2.callHash === h4.callHash
+        && h2.resultHash === h4.resultHash
+        && h1.callHash !== h2.callHash
+        && callHash === h1.callHash
+      ) {
+        if (hasActiveBg && isPollingOrReadTool(toolName, args)) {
+          return {
+            blocked: false,
+            warn: true,
+            kind: 'active_bg_poll',
+            count: 2,
+            reason: `[Tool Repeat Guard] Повторяющийся цикл опроса «${toolName}» при активной фоновой задаче 1С пропущен в щадящем режиме.`,
+          };
+        }
+        return {
+          blocked: true,
+          kind: 'tool_repeat',
+          count: 2,
+          reason: `[Tool Repeat Guard] Зафиксирован цикл без прогресса (${h1.toolName} → ${h2.toolName} → ${h3.toolName} → ${h4.toolName}) с одинаковыми результатами. Смени стратегию или проверь причину.`,
+        };
+      }
+    }
+
+    return deferredRevertWarn;
   }
 
   recordResult(sessionId, toolName, args, result) {
     const sid = String(sessionId || 'default');
     const callHash = ToolLoopTracker.hashCall(toolName, args);
     const resultHash = ToolLoopTracker.hashResult(result);
-    const isErr = Boolean(result?.isError || result?.ok === false);
-    const prev = this.#sessions.get(sid);
-    if (prev && prev.lastCallHash === callHash && (prev.lastResultHash === resultHash || (isErr && prev.lastWasError))) {
-      prev.consecutiveCount += 1;
-      prev.lastWasError = isErr;
-    } else {
-      this.#sessions.set(sid, {
-        lastCallHash: callHash,
-        lastResultHash: resultHash,
-        lastWasError: isErr,
-        consecutiveCount: 1,
-      });
+    const isErr = Boolean(result?.isError || result?.ok === false || result?.value?.ok === false);
+    const isRead = READ_TOOL_NAMES.has(String(toolName || '').toLowerCase());
+    let st = this.#sessions.get(sid);
+    if (!st) {
+      st = {
+        lastCallHash: '',
+        lastResultHash: '',
+        lastWasError: false,
+        consecutiveCount: 0,
+        history: [],
+      };
+      this.#sessions.set(sid, st);
     }
-    return this.#sessions.get(sid);
+
+    if (st.lastCallHash === callHash && (st.lastResultHash === resultHash || (isErr && st.lastWasError))) {
+      st.consecutiveCount += 1;
+      st.lastWasError = isErr;
+    } else {
+      st.lastCallHash = callHash;
+      st.lastResultHash = resultHash;
+      st.lastWasError = isErr;
+      st.consecutiveCount = 1;
+    }
+
+    st.history.push({ toolName: String(toolName || ''), callHash, resultHash, isErr, isRead });
+    if (st.history.length > 8) {
+      st.history = st.history.slice(-8);
+    }
+    return st;
   }
 
   /** Backwards-compatible helper for callers expecting `{ tripped, count, message }`. */
@@ -1152,32 +1492,52 @@ export class ToolLoopTracker {
     return { tripped: false, count: st.consecutiveCount };
   }
 
+  onCompacted(sessionId) {
+    const sid = String(sessionId || 'default');
+    const st = this.#sessions.get(sid);
+    if (!st) return;
+    st.lastCallHash = '';
+    st.lastResultHash = '';
+    st.consecutiveCount = 0;
+    st.history = st.history.filter((item) => !item.isRead);
+  }
+
+  onNewUserTurn(sessionId) {
+    const sid = String(sessionId || 'default');
+    const st = this.#sessions.get(sid);
+    if (!st) return;
+    st.lastCallHash = '';
+    st.lastResultHash = '';
+    st.consecutiveCount = 0;
+    st.history = [];
+  }
+
   reset(sessionId) {
-    this.#sessions.delete(String(sessionId || 'default'));
+    const sid = String(sessionId || 'default');
+    this.#sessions.delete(sid);
+    this.#fileHashHistory.delete(sid);
   }
 }
 
 // ============================================================================
-// P-03: Post-Compact Context Restore Tracker
+// P-03: Post-Compact Context Restore Tracker (compact manifest <= 3.5 KB)
 // ============================================================================
 
 export class PostCompactTracker {
   #sessions = new Map();
   #maxFiles;
-  #maxFileChars;
-  #maxTotalChars;
+  #maxTotalBytes;
 
-  constructor({ maxFiles = 5, maxFileChars = 6000, maxTotalChars = 20480, maxBytes } = {}) {
+  constructor({ maxFiles = 8, maxTotalChars = 3500, maxBytes } = {}) {
     this.#maxFiles = maxFiles;
-    this.#maxFileChars = maxFileChars;
-    this.#maxTotalChars = Number(maxTotalChars ?? maxBytes ?? 20480);
+    this.#maxTotalBytes = Number(maxTotalChars ?? maxBytes ?? 3500);
   }
 
   #ensure(sessionId) {
     const key = String(sessionId || 'default');
     if (!this.#sessions.has(key)) {
       this.#sessions.set(key, {
-        files: [], // [{ path, touchedAt }]
+        files: [], // [{ path, action, touchedAt, methods, verificationStatus }]
         skills: new Set(),
         needsRestore: false,
       });
@@ -1189,20 +1549,52 @@ export class PostCompactTracker {
     this.#sessions.delete(String(sessionId || 'default'));
   }
 
-  recordFile(sessionId, filePath) {
+  recordFile(sessionId, filePath, opts = {}) {
     const clean = String(filePath || '').trim();
     if (!clean) return;
     const abs = resolve(clean);
     const st = this.#ensure(sessionId);
+    const prev = st.files.find((f) => f.path.toLowerCase() === abs.toLowerCase());
+    const action = opts?.action === 'write' || prev?.action === 'write' ? 'write' : (opts?.action === 'read' ? 'read' : 'write');
+
+    let nextMethods = Array.isArray(prev?.methods) ? [...prev.methods] : [];
+    if (Array.isArray(opts?.methods) && opts.methods.length > 0) {
+      for (const m of opts.methods) {
+        const s = String(m || '').trim();
+        if (s && !nextMethods.includes(s)) nextMethods.push(s);
+      }
+    } else if (typeof opts?.changedText === 'string' && opts.changedText.trim()) {
+      for (const m of extractBslMethodNames(opts.changedText, { limit: 5 })) {
+        if (!nextMethods.includes(m)) nextMethods.push(m);
+      }
+    }
+
+    if (nextMethods.length === 0 && action === 'write' && BSL_EXTENSIONS.has(extname(abs).toLowerCase()) && existsSync(abs)) {
+      try {
+        const raw = readFileSync(abs, 'utf8');
+        nextMethods = extractBslMethodNames(raw, { limit: 5 });
+      } catch {
+        // ignore unreadable file
+      }
+    }
+    nextMethods = nextMethods.slice(0, 5);
+
+    const entry = {
+      path: abs,
+      action,
+      touchedAt: Date.now(),
+      methods: nextMethods,
+      verificationStatus: String(opts?.verificationStatus || prev?.verificationStatus || ''),
+    };
     st.files = [
-      { path: abs, touchedAt: Date.now() },
+      entry,
       ...st.files.filter((f) => f.path.toLowerCase() !== abs.toLowerCase()),
     ].slice(0, this.#maxFiles);
   }
 
   /** Backwards-compatible alias for OSS callers. */
   trackRead(sessionId, filePath) {
-    this.recordFile(sessionId, filePath);
+    this.recordFile(sessionId, filePath, { action: 'read' });
   }
 
   recordSkill(sessionId, skillName) {
@@ -1223,31 +1615,26 @@ export class PostCompactTracker {
     if (!st || !st.needsRestore) return '';
     st.needsRestore = false;
 
-    const parts = ['=== Автовосстановление контекста 1С после /compact ==='];
-    if (st.skills.size > 0) {
-      parts.push(`Активные навыки сессии: ${[...st.skills].join(', ')}`);
-    }
+    if (st.files.length === 0 && st.skills.size === 0) return '';
 
-    let remaining = this.#maxTotalChars;
-    const restoredFiles = [];
-    for (const item of st.files) {
-      if (remaining <= 256) break;
-      if (!existsSync(item.path)) continue;
-      try {
-        const raw = readFileSync(item.path, 'utf8');
-        const cap = Math.min(this.#maxFileChars, remaining - 128);
-        const snippet = raw.length > cap ? `${raw.slice(0, cap)}\n... [обрезано до ${cap} симв.]` : raw;
-        const block = `\n--- Файл: ${item.path} ---\n${snippet}`;
-        parts.push(block);
-        remaining -= block.length;
-        restoredFiles.push(item.path);
-      } catch {
-        // skip unreadable file
+    const parts = ['=== Манифест рабочей сессии 1С после /compact ==='];
+    if (st.skills.size > 0) {
+      parts.push(`Навыки: ${[...st.skills].join(', ')}`);
+    }
+    if (st.files.length > 0) {
+      parts.push('Изменённые/открытые файлы (дочитывай нужные диапазоны через read):');
+      for (const item of st.files) {
+        const tag = item.action === 'read' ? 'READ' : 'WRITE';
+        const methodsPart = item.methods?.length > 0 ? ` (методы: ${item.methods.join(', ')})` : '';
+        const statusPart = item.verificationStatus ? ` [${item.verificationStatus}]` : '';
+        const line = `- [${tag}] ${item.path}${methodsPart}${statusPart}`;
+        const candidate = `${parts.join('\n')}\n${line}`;
+        if (Buffer.byteLength(candidate, 'utf8') > this.#maxTotalBytes) break;
+        parts.push(line);
       }
     }
 
-    if (restoredFiles.length === 0 && st.skills.size === 0) return '';
-    return parts.join('\n');
+    return truncateUtf8Bytes(parts.join('\n'), this.#maxTotalBytes);
   }
 
   /** Backwards-compatible alias for OSS callers. */
@@ -1640,10 +2027,242 @@ export function discoverDynamicRules({ workspaceRoot = '', projectRoot = '', loc
   };
 }
 
+const EDT_EXTENSIONS_MAP = new Map([
+  ['.form', { category: 'form', skills: ['form-info', 'form-edit', 'form-add', 'form-validate'], editSkills: ['form-edit', 'form-add', 'form-compile'], ruleFile: 'managed-forms.md', label: 'EDT-форма (.form)' }],
+  ['.rights', { category: 'rights', skills: ['role-info', 'role-edit', 'role-validate'], editSkills: ['role-edit', 'role-add', 'role-compile'], ruleFile: 'access-rights-rls.md', label: 'EDT-права роли (.rights)' }],
+  ['.dcs', { category: 'template', skills: ['skd-info', 'skd-edit', 'skd-validate'], editSkills: ['skd-edit', 'skd-add', 'skd-compile'], ruleFile: 'metadata-xml.md', label: 'EDT-схема компоновки (.dcs)' }],
+  ['.mdo', { category: 'config', skills: ['cf-info', 'cf-edit', 'cf-validate'], editSkills: ['cf-edit', 'cf-add', 'meta-edit'], ruleFile: 'metadata-xml.md', label: 'EDT-метаданные (.mdo)' }],
+]);
+
+const EDT_PATH_HINT_RX = /(?:^|[\\/])src[\\/](?:Configuration|Catalogs|Documents|CommonModules|DataProcessors|Reports|Roles|CommonForms|CommonTemplates|InformationRegisters|AccumulationRegisters|AccountingRegisters|CalculationRegisters|Enums|Subsystems|Constants|ExchangePlans|BusinessProcesses|Tasks|EventSubscriptions|ScheduledJobs|HTTPServices|WebServices)[\\/]/i;
+
+const EDIT_SKILL_CATEGORY_MAP = new Map([
+  ['form-edit', 'form'],
+  ['form-add', 'form'],
+  ['form-compile', 'form'],
+  ['role-edit', 'rights'],
+  ['role-add', 'rights'],
+  ['role-compile', 'rights'],
+  ['skd-edit', 'template'],
+  ['skd-add', 'template'],
+  ['skd-compile', 'template'],
+  ['cf-edit', 'config'],
+  ['cf-add', 'config'],
+  ['meta-edit', 'config'],
+]);
+
+const EDIT_ONLY_TOOLS = new Set(['edit', 'edit_file', 'replace_file_content']);
+const UUID_INLINE_RX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const VALUE_ONLY_ALLOWED_TAGS = new Set(['v8:content', 'content']);
+const VALUE_ONLY_ALLOWED_PARENTS = new Set(['title', 'synonym', 'tooltip', 'extendedtooltip']);
+
+function isEdtProjectContext(filePath, workspaceRoot = '') {
+  const s = stripNtfsAdsSuffix(filePath);
+  if (!s) return false;
+  if (EDT_PATH_HINT_RX.test(s)) return true;
+  const ws = safeStr(workspaceRoot).trim();
+  if (ws && existsSync(join(ws, 'src', 'Configuration', 'Configuration.mdo'))) {
+    return true;
+  }
+  let cursor = dirname(resolve(s));
+  for (let i = 0; i < 8; i += 1) {
+    if (
+      existsSync(join(cursor, 'Configuration.mdo'))
+      || existsSync(join(cursor, 'src', 'Configuration', 'Configuration.mdo'))
+    ) {
+      return true;
+    }
+    const parent = dirname(cursor);
+    if (!parent || parent === cursor) break;
+    cursor = parent;
+  }
+  return false;
+}
+
+/**
+ * Classify a 1C metadata XML or EDT file for P-33 `metadataXmlGuard`.
+ * Strips Windows NTFS ADS suffixes (e.g. `::$DATA`) before matching.
+ * Returns `null` for non-1C files.
+ */
+export function classifyGuardedMetadataFile(filePath, rawOptions = {}) {
+  const opts = rawOptions && typeof rawOptions === 'object' ? rawOptions : {};
+  const workspaceRoot = safeStr(opts.workspaceRoot);
+  const s = stripNtfsAdsSuffix(filePath);
+  if (!s) return null;
+
+  if (/(?:^|[\\/])Ext[\\/]Form\.xml$/i.test(s)) {
+    return {
+      category: 'form',
+      skills: ['form-info', 'form-edit', 'form-add', 'form-validate'],
+      editSkills: ['form-edit', 'form-add', 'form-compile'],
+      ruleFile: 'managed-forms.md',
+      label: 'Ext/Form.xml',
+      isEdt: false,
+    };
+  }
+  if (/(?:^|[\\/])Ext[\\/]Rights\.xml$/i.test(s)) {
+    return {
+      category: 'rights',
+      skills: ['role-info', 'role-edit', 'role-validate'],
+      editSkills: ['role-edit', 'role-add', 'role-compile'],
+      ruleFile: 'access-rights-rls.md',
+      label: 'Ext/Rights.xml',
+      isEdt: false,
+    };
+  }
+  if (/(?:^|[\\/])Ext[\\/]Template\.xml$/i.test(s)) {
+    return {
+      category: 'template',
+      skills: ['skd-info', 'skd-edit', 'skd-validate'],
+      editSkills: ['skd-edit', 'skd-add', 'skd-compile'],
+      ruleFile: 'metadata-xml.md',
+      label: 'Ext/Template.xml',
+      isEdt: false,
+    };
+  }
+  if (/(?:^|[\\/])(?:Configuration|ConfigDumpInfo)\.xml$/i.test(s)) {
+    return {
+      category: 'config',
+      skills: ['cf-info', 'cf-edit', 'cf-validate'],
+      editSkills: ['cf-edit', 'cf-add', 'meta-edit'],
+      ruleFile: 'metadata-xml.md',
+      label: basename(s),
+      isEdt: false,
+    };
+  }
+
+  const ext = extname(s).toLowerCase();
+  const edtSpec = EDT_EXTENSIONS_MAP.get(ext);
+  if (edtSpec && isEdtProjectContext(s, workspaceRoot)) {
+    return {
+      ...edtSpec,
+      isEdt: true,
+    };
+  }
+  return null;
+}
+
+/**
+ * Strict value-only metadata XML edit check (blocks all bypass vectors):
+ * - Always `false` in `deny` mode
+ * - Always `false` for `Rights.xml` and ALL EDT files (`.mdo`, `.form`, `.rights`, `.dcs`)
+ * - Always `false` for full writes or `replace_all: true`
+ * - In `warn` mode for Form.xml / Template.xml / Configuration.xml, requires the exact edit
+ *   to lie strictly inside a non-structural XML presentation text node `<v8:content>` inside
+ *   `<Title>`, `<Synonym>`, `<ToolTip>`, or `<ExtendedTooltip>` without `<`/`>`/UUID/booleans/IDs.
+ */
+export function isValueOnlyMetadataEdit(toolName, args, rawOptions = {}) {
+  const opts = rawOptions && typeof rawOptions === 'object' ? rawOptions : {};
+  const mode = safeStr(opts.mode) || 'warn';
+  const filePath = stripNtfsAdsSuffix(opts.filePath);
+  const classification = opts.classification && typeof opts.classification === 'object' ? opts.classification : null;
+  const fileText = typeof opts.fileText === 'string' ? opts.fileText : null;
+  const workspaceRoot = safeStr(opts.workspaceRoot);
+
+  if (mode === 'deny') return false;
+  const lowerName = safeStr(toolName).trim().toLowerCase();
+  if (!EDIT_ONLY_TOOLS.has(lowerName)) return false;
+
+  const safeArgs = args && typeof args === 'object' ? args : {};
+  if (safeArgs.replace_all === true || safeArgs.AllowMultiple === true) return false;
+
+  const cls = classification || classifyGuardedMetadataFile(filePath, { workspaceRoot });
+  if (!cls) return false;
+  if (cls.isEdt === true) return false;
+  if (cls.category === 'rights') return false;
+
+  const oldStr = safeArgs.old_string ?? safeArgs.oldString ?? safeArgs.oldText ?? safeArgs.TargetContent;
+  const newStr = safeArgs.new_string ?? safeArgs.newString ?? safeArgs.newText ?? safeArgs.ReplacementContent;
+  if (typeof oldStr !== 'string' || typeof newStr !== 'string') return false;
+  if (oldStr.length === 0 || oldStr.length > 300 || newStr.length > 300) return false;
+  if (/[\r\n<>]/.test(oldStr) || /[\r\n<>]/.test(newStr)) return false;
+  if (UUID_INLINE_RX.test(oldStr) || UUID_INLINE_RX.test(newStr)) return false;
+
+  if (/^(?:true|false|\d+)$/i.test(oldStr.trim()) || /^(?:true|false|\d+)$/i.test(newStr.trim())) {
+    return false;
+  }
+
+  let content = fileText;
+  if (content === null && filePath && existsSync(filePath)) {
+    try {
+      const st = statSync(filePath);
+      if (st.size <= 5 * 1024 * 1024) {
+        content = readFileSync(filePath, 'utf8');
+      }
+    } catch {
+      return false;
+    }
+  }
+  if (typeof content !== 'string' || !content) return false;
+
+  const idx = content.indexOf(oldStr);
+  if (idx === -1) return false;
+  if (content.indexOf(oldStr, idx + 1) !== -1) return false;
+
+  let lastGt = -1;
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    const ch = content[i];
+    if (ch === '>') {
+      lastGt = i;
+      break;
+    }
+    if (ch === '<') return false;
+  }
+  if (lastGt === -1) return false;
+
+  let nextLt = -1;
+  for (let i = idx + oldStr.length; i < content.length; i += 1) {
+    const ch = content[i];
+    if (ch === '<') {
+      nextLt = i;
+      break;
+    }
+    if (ch === '>') return false;
+  }
+  if (nextLt === -1) return false;
+
+  const fullNodeText = content.slice(lastGt + 1, nextLt);
+  if (UUID_INLINE_RX.test(fullNodeText)) return false;
+
+  const openLt = content.lastIndexOf('<', lastGt);
+  if (openLt === -1) return false;
+  const openTagRaw = content.slice(openLt + 1, lastGt).trim();
+  if (!openTagRaw || openTagRaw.startsWith('/') || openTagRaw.startsWith('!') || openTagRaw.startsWith('?') || openTagRaw.endsWith('/')) {
+    return false;
+  }
+  const tagName = openTagRaw.split(/[\s/>]/)[0].toLowerCase();
+  if (!VALUE_ONLY_ALLOWED_TAGS.has(tagName)) {
+    return false;
+  }
+
+  const lookback = content.slice(Math.max(0, openLt - 600), openLt);
+  const tagRx = /<\s*(\/?)\s*([A-Za-z0-9_:-]+)(?:\s[^>]*)?(\/?)>/g;
+  const openStack = [];
+  let tm;
+  while ((tm = tagRx.exec(lookback)) !== null) {
+    const isClose = tm[1] === '/';
+    const isSelfClose = tm[3] === '/';
+    const tName = tm[2].toLowerCase();
+    const localName = tName.includes(':') ? tName.split(':').pop() : tName;
+    if (isSelfClose) continue;
+    if (isClose) {
+      for (let k = openStack.length - 1; k >= 0; k -= 1) {
+        if (openStack[k] === localName) {
+          openStack.length = k;
+          break;
+        }
+      }
+    } else {
+      openStack.push(localName);
+    }
+  }
+  return openStack.some((t) => VALUE_ONLY_ALLOWED_PARENTS.has(t));
+}
+
 export class StreamRulesEngine {
   #injectedBySession = new Map();
-  #formWarnedBySession = new Set();
-  #usedFormSkillBySession = new Set();
+  #warnedCategoriesBySession = new Map();
+  #usedEditSkillsBySession = new Map();
   #customCache = new Map();
   #rulesDir;
 
@@ -1658,38 +2277,86 @@ export class StreamRulesEngine {
   clearSession(sessionId) {
     const sid = String(sessionId || 'default');
     this.#injectedBySession.delete(sid);
-    this.#formWarnedBySession.delete(sid);
-    this.#usedFormSkillBySession.delete(sid);
-  }
-
-  markSkillUsed(sessionId, skillName) {
-    if (/^form-/i.test(String(skillName || '').trim())) {
-      this.#usedFormSkillBySession.add(String(sessionId || 'default'));
-    }
+    this.#warnedCategoriesBySession.delete(sid);
+    this.#usedEditSkillsBySession.delete(sid);
   }
 
   /**
-   * Soft first-attempt steering: if agent attempts raw write/edit on Form.xml without having used
-   * cc-1c-skills (form-edit/form-compile/form-add), reject once with clear guidance + rule digest.
+   * Only real edit/add/compile skills unlock metadataXmlGuard categories.
+   * Informational skills (`form-info`, `role-info`, `skd-info`, `cf-info`) do NOT unlock editing.
    */
-  checkRawFormXmlSteering(sessionId, toolName, filePath) {
+  markSkillUsed(sessionId, skillName) {
+    const sid = String(sessionId || 'default');
+    const clean = String(skillName || '').trim().toLowerCase();
+    const cat = EDIT_SKILL_CATEGORY_MAP.get(clean);
+    if (!cat) return;
+    let set = this.#usedEditSkillsBySession.get(sid);
+    if (!set) {
+      set = new Set();
+      this.#usedEditSkillsBySession.set(sid, set);
+    }
+    set.add(cat);
+  }
+
+  /**
+   * P-33: Evaluate metadata XML / EDT guard (`warn` | `deny` | `off`).
+   * Works independently of `dynamicRules: false`.
+   */
+  evaluateMetadataXmlGuard(sessionId, toolName, args, filePath, { mode = 'warn', workspaceRoot = '' } = {}) {
+    const effectiveMode = METADATA_XML_GUARD_MODES.has(mode) ? mode : 'warn';
+    if (effectiveMode === 'off') return null;
+
     const sid = String(sessionId || 'default');
     const name = String(toolName || '').toLowerCase();
     if (!WRITE_TOOL_NAMES.has(name)) return null;
-    if (!/(?:^|[\\/])Ext[\\/]Form\.xml$/i.test(String(filePath || ''))) return null;
-    if (this.#usedFormSkillBySession.has(sid) || this.#formWarnedBySession.has(sid)) return null;
 
-    this.#formWarnedBySession.add(sid);
-    const ruleText = this.readRuleFile('managed-forms.md', 3500);
+    const cls = classifyGuardedMetadataFile(filePath, { workspaceRoot });
+    if (!cls) return null;
+
+    if (this.#usedEditSkillsBySession.get(sid)?.has(cls.category)) {
+      return null;
+    }
+
+    if (isValueOnlyMetadataEdit(name, args, { mode: effectiveMode, filePath, classification: cls, workspaceRoot })) {
+      return null;
+    }
+
+    if (effectiveMode === 'warn') {
+      let warned = this.#warnedCategoriesBySession.get(sid);
+      if (warned?.has(cls.category)) {
+        return null;
+      }
+      if (!warned) {
+        warned = new Set();
+        this.#warnedCategoriesBySession.set(sid, warned);
+      }
+      warned.add(cls.category);
+    }
+
+    const skillsList = cls.skills.map((s) => `\`${s}\``).join(', ');
+    const editSkillsList = cls.editSkills.map((s) => `\`${s}\``).join(', ');
+    const ruleText = cls.ruleFile ? this.readRuleFile(cls.ruleFile, 3000) : '';
+
     return {
       blocked: true,
+      category: cls.category,
+      mode: effectiveMode,
       reason: [
-        '[Stream Rules 1С] Прямая ручная правка `Ext/Form.xml` часто ломает нумерацию ID элементов, контекстные меню и события.',
-        'Рекомендуется использовать навыки `cc-1c-skills`: `form-info`, `form-edit`, `form-add`, `form-validate`.',
-        'Если ручная правка действительно необходима — повтори вызов, и он будет пропущен.',
-        ruleText ? `\n--- Краткая памятка managed-forms.md ---\n${ruleText}` : '',
+        `[Metadata XML Guard 1С (${effectiveMode})] Прямая ручная правка \`${cls.label}\` часто ломает структуру метаданных 1С (UUID, нумерацию ID, права, события).`,
+        `Рекомендуется использовать навыки \`cc-1c-skills\`: ${skillsList}.`,
+        effectiveMode === 'deny'
+          ? `Режим \`deny\`: ручная правка заблокирована до вызова профильного edit-навыка (${editSkillsList}).`
+          : 'Если ручная правка действительно необходима — повтори вызов, и он будет пропущен.',
+        ruleText ? `\n--- Краткая памятка ${cls.ruleFile} ---\n${ruleText}` : '',
       ].filter(Boolean).join('\n'),
     };
+  }
+
+  /**
+   * Backward-compatible wrapper for Form.xml soft steering (`warn` mode).
+   */
+  checkRawFormXmlSteering(sessionId, toolName, filePath) {
+    return this.evaluateMetadataXmlGuard(sessionId, toolName, {}, filePath, { mode: 'warn' });
   }
 
   readRuleFile(fileName, maxChars = DEFAULT_RULE_MAX_CHARS) {
@@ -1827,18 +2494,18 @@ export function validateBslSyntaxFast(bslSource) {
   let lastOpenParenLine = 0;
 
   const openers = [
-    { rx: /^\s*(?:Процедура|Procedure)\s+[A-Za-zА-Яа-яЁё_]/i, close: 'КонецПроцедуры', kind: 'procedure' },
-    { rx: /^\s*(?:Функция|Function)\s+[A-Za-zА-Яа-яЁё_]/i, close: 'КонецФункции', kind: 'function' },
+    { rx: /^\s*(?:(?:Асинх|Async)\s+)?(?:Процедура|Procedure)\s+[A-Za-zА-Яа-яЁё_]/i, close: 'КонецПроцедуры', kind: 'procedure' },
+    { rx: /^\s*(?:(?:Асинх|Async)\s+)?(?:Функция|Function)\s+[A-Za-zА-Яа-яЁё_]/i, close: 'КонецФункции', kind: 'function' },
     { rx: /^\s*(?:Если|If)(?![A-Za-zА-Яа-яЁё0-9_])/i, close: 'КонецЕсли', kind: 'if' },
     { rx: /^\s*(?:Для|For|Пока|While)(?![A-Za-zА-Яа-яЁё0-9_])/i, close: 'КонецЦикла', kind: 'loop' },
     { rx: /^\s*(?:Попытка|Try)(?![A-Za-zА-Яа-яЁё0-9_])/i, close: 'КонецПопытки', kind: 'try' },
   ];
   const closers = [
-    { rx: /^\s*(?:КонецПроцедуры|EndProcedure)(?![A-Za-zА-Яа-яЁё0-9_])/i, kind: 'procedure' },
-    { rx: /^\s*(?:КонецФункции|EndFunction)(?![A-Za-zА-Яа-яЁё0-9_])/i, kind: 'function' },
-    { rx: /^\s*(?:КонецЕсли|EndIf)(?![A-Za-zА-Яа-яЁё0-9_])/i, kind: 'if' },
-    { rx: /^\s*(?:КонецЦикла|EndDo)(?![A-Za-zА-Яа-яЁё0-9_])/i, kind: 'loop' },
-    { rx: /^\s*(?:КонецПопытки|EndTry)(?![A-Za-zА-Яа-яЁё0-9_])/i, kind: 'try' },
+    { rx: /^\s*(?:КонецПроцедуры|EndProcedure)(?![A-Za-zА-Яа-яЁё0-9_])/i, inlineRx: /(?:^|[^A-Za-zА-Яа-яЁё0-9_])(?:КонецПроцедуры|EndProcedure)(?![A-Za-zА-Яа-яЁё0-9_])/i, kind: 'procedure' },
+    { rx: /^\s*(?:КонецФункции|EndFunction)(?![A-Za-zА-Яа-яЁё0-9_])/i, inlineRx: /(?:^|[^A-Za-zА-Яа-яЁё0-9_])(?:КонецФункции|EndFunction)(?![A-Za-zА-Яа-яЁё0-9_])/i, kind: 'function' },
+    { rx: /^\s*(?:КонецЕсли|EndIf)(?![A-Za-zА-Яа-яЁё0-9_])/i, inlineRx: /(?:^|[^A-Za-zА-Яа-яЁё0-9_])(?:КонецЕсли|EndIf)(?![A-Za-zА-Яа-яЁё0-9_])/i, kind: 'if' },
+    { rx: /^\s*(?:КонецЦикла|EndDo)(?![A-Za-zА-Яа-яЁё0-9_])/i, inlineRx: /(?:^|[^A-Za-zА-Яа-яЁё0-9_])(?:КонецЦикла|EndDo)(?![A-Za-zА-Яа-яЁё0-9_])/i, kind: 'loop' },
+    { rx: /^\s*(?:КонецПопытки|EndTry)(?![A-Za-zА-Яа-яЁё0-9_])/i, inlineRx: /(?:^|[^A-Za-zА-Яа-яЁё0-9_])(?:КонецПопытки|EndTry)(?![A-Za-zА-Яа-яЁё0-9_])/i, kind: 'try' },
   ];
 
   for (let idx = 0; idx < lines.length; idx += 1) {
@@ -1891,7 +2558,8 @@ export function validateBslSyntaxFast(bslSource) {
 
     for (const op of openers) {
       if (op.rx.test(codeOnly)) {
-        const closedSameLine = closers.some((c) => c.kind === op.kind && c.rx.test(codeOnly.replace(op.rx, '')));
+        const restOfLine = codeOnly.replace(op.rx, '');
+        const closedSameLine = closers.some((c) => c.kind === op.kind && (c.inlineRx || c.rx).test(restOfLine));
         if (!closedSameLine) {
           blockStack.push({ kind: op.kind, close: op.close, line: lineNo });
         }
@@ -2085,6 +2753,288 @@ function hashFileSha256Safe(filePath) {
   }
 }
 
+const BSL_COLD_START_TIMEOUT_MS = 180_000;
+const PLATFORM_HELP_INSTALL_COOLDOWN_MS = 10 * 60 * 1000;
+const PLATFORM_HELP_LOCK_STALE_MS = 5 * 60 * 1000;
+const LOCAL_PLATFORM_HELP_CANDIDATES = process.platform === 'win32'
+  ? ['C:\\ProgramData\\bsl-analyzer\\platform-help']
+  : ['/usr/local/share/bsl-analyzer/platform-help'];
+
+let platformHelpInstallInFlight = null;
+let platformHelpLastFailureAt = 0;
+let platformHelpLastFailureError = '';
+
+function getUserPlatformHelpDir(env = process.env) {
+  const userHome = String(env?.USERPROFILE || env?.HOME || '').trim() || homedir();
+  return join(userHome, '.onec-ai', 'bsl-analyzer', 'platform-help');
+}
+
+function getLocalPlatformHelpCandidates(env = process.env) {
+  const userHome = String(env?.USERPROFILE || env?.HOME || '').trim() || homedir();
+  return [
+    ...LOCAL_PLATFORM_HELP_CANDIDATES,
+    getUserPlatformHelpDir(env),
+    join(userHome, '.dsh', 'open-1c-ai-kit', 'bsl-analyzer', 'platform-help'),
+  ];
+}
+
+function hasValidPlatformHelpDir(dirPath) {
+  return Boolean(
+    dirPath
+    && existsSync(join(dirPath, 'manifest.json'))
+    && existsSync(join(dirPath, 'platform_data.json')),
+  );
+}
+
+function hasAutoCurrentPlatformHelpCache(env = process.env) {
+  const localAppData = String(env?.LOCALAPPDATA || '').trim() || join(homedir(), 'AppData', 'Local');
+  return existsSync(join(localAppData, 'bsl-analyzer', 'platform-help', 'auto', 'current'));
+}
+
+/**
+ * Scan local 1C:Enterprise installations for `bin/shcntx_ru.hbk` (newest version first).
+ */
+export function findLocal1cHbkBinDir(env = process.env) {
+  const roots = process.platform === 'win32'
+    ? [
+        join(String(env?.ProgramFiles || '').trim() || 'C:\\Program Files', '1cv8'),
+        join(String(env?.['ProgramFiles(x86)'] || '').trim() || 'C:\\Program Files (x86)', '1cv8'),
+      ]
+    : ['/opt/1cv8/x86_64', '/opt/1cv8/i386'];
+  const candidates = [];
+  for (const base1c of roots) {
+    if (!base1c || !existsSync(base1c)) continue;
+    try {
+      for (const entry of readdirSync(base1c, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const binDir = process.platform === 'win32'
+          ? join(base1c, entry.name, 'bin')
+          : join(base1c, entry.name);
+        if (existsSync(join(binDir, 'shcntx_ru.hbk'))) {
+          candidates.push({ ver: entry.name, binDir });
+        }
+      }
+    } catch {
+      // ignore unreadable directories
+    }
+  }
+  candidates.sort((a, b) => b.ver.localeCompare(a.ver, undefined, { numeric: true }));
+  return candidates[0]?.binDir || '';
+}
+
+export function resolveBslPlatformHelpContext(env = process.env) {
+  const baseEnv = env && typeof env === 'object' ? env : {};
+  const explicitCorpus = String(baseEnv.BSL_PLATFORM_HELP_CORPUS || '').trim();
+  const explicitCacheDir = String(baseEnv.BSL_PLATFORM_HELP_CACHE_DIR || '').trim();
+  const localDir = getLocalPlatformHelpCandidates(baseEnv).find((dir) => hasValidPlatformHelpDir(dir)) || '';
+  const hasLocalCorpus = Boolean(localDir);
+  const hasAutoCurrent = hasAutoCurrentPlatformHelpCache(baseEnv);
+  const explicit = Boolean(explicitCorpus || explicitCacheDir);
+  const corpus = explicit ? explicitCorpus : localDir;
+  const isHttps = /^https?:\/\//i.test(corpus);
+  const needsColdTimeout = !hasLocalCorpus && !hasAutoCurrent && !isHttps;
+
+  return {
+    explicit,
+    corpus,
+    localDir,
+    hasLocalCorpus,
+    hasAutoCurrent,
+    isHttps,
+    needsColdTimeout,
+    buildEnv(stripCorpus = false) {
+      const nextEnv = { ...baseEnv };
+      if (stripCorpus) {
+        delete nextEnv.BSL_PLATFORM_HELP_CORPUS;
+      } else if (corpus && !explicitCorpus) {
+        nextEnv.BSL_PLATFORM_HELP_CORPUS = corpus;
+      }
+      return nextEnv;
+    },
+  };
+}
+
+function tryAcquirePlatformHelpLock(lockPath) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      try {
+        writeFileSync(fd, `${process.pid}\n${Date.now()}\n`, 'utf8');
+      } finally {
+        closeSync(fd);
+      }
+      return true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return false;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > PLATFORM_HELP_LOCK_STALE_MS) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Ensure a local `platform-help` corpus exists by packaging local 1C `.hbk` files via `bsl-analyzer platform-help package`.
+ * Strictly local — never makes unsolicited outbound HTTP requests.
+ */
+export async function ensureLocalBslPlatformHelpCorpus({ bslAnalyzerExe = '', env = process.env, execRunner = null } = {}) {
+  const baseEnv = env && typeof env === 'object' ? env : process.env;
+  const existingDir = getLocalPlatformHelpCandidates(baseEnv).find((dir) => hasValidPlatformHelpDir(dir));
+  if (existingDir) {
+    return { ok: true, dir: existingDir, source: 'existing' };
+  }
+  if (platformHelpLastFailureAt && (Date.now() - platformHelpLastFailureAt) < PLATFORM_HELP_INSTALL_COOLDOWN_MS) {
+    return { ok: false, skipped: 'cooldown', error: platformHelpLastFailureError || 'recent failure cooldown' };
+  }
+  if (platformHelpInstallInFlight) {
+    return platformHelpInstallInFlight;
+  }
+
+  platformHelpInstallInFlight = (async () => {
+    const recheck = getLocalPlatformHelpCandidates(baseEnv).find((dir) => hasValidPlatformHelpDir(dir));
+    if (recheck) return { ok: true, dir: recheck, source: 'existing' };
+
+    const hbkBinDir = findLocal1cHbkBinDir(baseEnv);
+    const runner = typeof execRunner === 'function' ? execRunner : execFileAsync;
+    if (!hbkBinDir || (!execRunner && (!bslAnalyzerExe || !existsSync(bslAnalyzerExe)))) {
+      return { ok: false, skipped: 'no_local_hbk_or_binary' };
+    }
+
+    const targetDir = getUserPlatformHelpDir(baseEnv);
+    mkdirSync(dirname(targetDir), { recursive: true });
+    const lockPath = `${targetDir}.lock`;
+    if (!tryAcquirePlatformHelpLock(lockPath)) {
+      const afterLock = getLocalPlatformHelpCandidates(baseEnv).find((dir) => hasValidPlatformHelpDir(dir));
+      return afterLock ? { ok: true, dir: afterLock, source: 'existing' } : { ok: false, skipped: 'locked' };
+    }
+
+    const tmpDir = `${targetDir}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+    try {
+      mkdirSync(tmpDir, { recursive: true });
+      await runner(bslAnalyzerExe || 'bsl-analyzer', [
+        'platform-help',
+        'package',
+        '--hbk-dir', hbkBinDir,
+        '-o', tmpDir,
+      ], { timeout: BSL_COLD_START_TIMEOUT_MS, windowsHide: true });
+      if (!hasValidPlatformHelpDir(tmpDir)) {
+        platformHelpLastFailureAt = Date.now();
+        platformHelpLastFailureError = 'packaged platform-help directory is incomplete';
+        return { ok: false, error: platformHelpLastFailureError };
+      }
+      if (hasValidPlatformHelpDir(targetDir)) {
+        return { ok: true, dir: targetDir, source: 'existing' };
+      }
+      if (existsSync(targetDir)) rmSync(targetDir, { recursive: true, force: true });
+      renameSync(tmpDir, targetDir);
+      platformHelpLastFailureAt = 0;
+      platformHelpLastFailureError = '';
+      return { ok: true, dir: targetDir, source: 'local_hbk' };
+    } catch (err) {
+      platformHelpLastFailureAt = Date.now();
+      platformHelpLastFailureError = String(err?.message || err || 'hbk package failed');
+      return { ok: false, error: platformHelpLastFailureError };
+    } finally {
+      try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      try { rmSync(lockPath, { force: true }); } catch { /* ignore */ }
+    }
+  })().finally(() => {
+    platformHelpInstallInFlight = null;
+  });
+
+  return platformHelpInstallInFlight;
+}
+
+export function describeBslAnalyzerError(err, timeoutMs = 0) {
+  const parts = [];
+  if (err?.killed || err?.code === 'ETIMEDOUT') {
+    parts.push(timeoutMs > 0 ? `timeout (${timeoutMs}ms)` : 'timeout/killed');
+  }
+  if (err?.code !== undefined && err?.code !== null && err?.code !== '') {
+    parts.push(`code=${err.code}`);
+  }
+  if (err?.signal) parts.push(`signal=${err.signal}`);
+  const stderrTrimmed = String(err?.stderr || '').trim().replace(/\s+/g, ' ');
+  if (stderrTrimmed) {
+    parts.push(`stderr=${stderrTrimmed.length > 240 ? `${stderrTrimmed.slice(0, 237)}...` : stderrTrimmed}`);
+  }
+  const stdoutTrimmed = String(err?.stdout || '').trim().replace(/\s+/g, ' ');
+  if (stdoutTrimmed && !stderrTrimmed) {
+    parts.push(`stdout=${stdoutTrimmed.length > 240 ? `...${stdoutTrimmed.slice(-237)}` : stdoutTrimmed}`);
+  }
+  if (!stderrTrimmed && !stdoutTrimmed && !err?.killed) {
+    parts.push('процесс не вывел текст ошибки (проверьте запуск bsl-analyzer вручную / антивирус / VC++ runtime)');
+  }
+  const msg = String(err?.message || err || 'unknown').trim();
+  return parts.length > 0 ? `${msg} [${parts.join('; ')}]` : msg;
+}
+
+async function execBslAnalyzerWithoutCorpusRetry(execRunner, bslAnalyzerExe, cliArgs, helpCtx, retryTimeoutMs) {
+  try {
+    const retryRes = await execRunner(bslAnalyzerExe, cliArgs, {
+      timeout: retryTimeoutMs,
+      windowsHide: true,
+      env: helpCtx.buildEnv(true),
+    });
+    const out = retryRes?.stdout || '';
+    if (out.includes('{') && !isValidCompleteJsonl(out)) {
+      return { stdout: '', okRun: false, error: 'truncated or malformed JSONL output from bsl-analyzer' };
+    }
+    return { stdout: out, okRun: true };
+  } catch (retryErr) {
+    if (!isAbortedBslProcessError(retryErr) && typeof retryErr?.stdout === 'string' && isValidCompleteJsonl(retryErr.stdout)) {
+      return { stdout: retryErr.stdout, okRun: true };
+    }
+    return { stdout: '', okRun: false, error: describeBslAnalyzerError(retryErr, retryTimeoutMs), cause: retryErr };
+  }
+}
+
+export async function execBslAnalyzerWithCorpus(execRunner, bslAnalyzerExe, cliArgs, timeoutMs, { strictTimeout = false, env = process.env } = {}) {
+  const helpCtx = resolveBslPlatformHelpContext(env);
+  if (!strictTimeout && !helpCtx.explicit && !helpCtx.hasLocalCorpus && typeof execRunner !== 'function') {
+    void ensureLocalBslPlatformHelpCorpus({ bslAnalyzerExe, env }).catch(() => {});
+  }
+  const initialTimeoutMs = (!strictTimeout && helpCtx.needsColdTimeout) ? Math.max(timeoutMs, BSL_COLD_START_TIMEOUT_MS) : timeoutMs;
+  const retryTimeoutMs = strictTimeout ? timeoutMs : Math.max(initialTimeoutMs, BSL_COLD_START_TIMEOUT_MS);
+  try {
+    const res = await execRunner(bslAnalyzerExe, cliArgs, {
+      timeout: initialTimeoutMs,
+      windowsHide: true,
+      env: helpCtx.buildEnv(false),
+    });
+    const okStderr = String(res?.stderr || '');
+    if (!strictTimeout && helpCtx.corpus && !helpCtx.hasAutoCurrent && /platform help unavailable/i.test(okStderr)) {
+      return execBslAnalyzerWithoutCorpusRetry(execRunner, bslAnalyzerExe, cliArgs, helpCtx, retryTimeoutMs);
+    }
+    const out = res?.stdout || '';
+    if (out.includes('{') && !isValidCompleteJsonl(out)) {
+      return { stdout: '', okRun: false, error: 'truncated or malformed JSONL output from bsl-analyzer' };
+    }
+    return { stdout: out, okRun: true };
+  } catch (err) {
+    const aborted = isAbortedBslProcessError(err);
+    const nonDiagnosticExit = strictTimeout && typeof err?.code === 'number' && err.code !== 1;
+    if (!aborted && !nonDiagnosticExit && typeof err?.stdout === 'string' && err.stdout.includes('{')) {
+      if (isValidCompleteJsonl(err.stdout, { requireTerminalOrDiagnostics: strictTimeout })) {
+        return { stdout: err.stdout, okRun: true };
+      }
+    }
+    const stderrText = String(err?.stderr || '');
+    if (!strictTimeout && !aborted && helpCtx.corpus && !helpCtx.hasAutoCurrent && /platform help unavailable/i.test(stderrText)) {
+      return execBslAnalyzerWithoutCorpusRetry(execRunner, bslAnalyzerExe, cliArgs, helpCtx, retryTimeoutMs);
+    }
+    return { stdout: '', okRun: false, error: describeBslAnalyzerError(err, initialTimeoutMs), cause: err };
+  }
+}
+
 export async function validateBslWithRustAnalyzer(bslFilePath, bslAnalyzerExe, { timeoutMs = 4000, execRunner = null } = {}) {
   const runner = typeof execRunner === 'function' ? execRunner : execFileAsync;
   if (!bslFilePath || !existsSync(bslFilePath)) return null;
@@ -2092,28 +3042,18 @@ export async function validateBslWithRustAnalyzer(bslFilePath, bslAnalyzerExe, {
     return null;
   }
   const absFile = resolve(bslFilePath);
-  let stdout = '';
-  try {
-    const res = await runner(bslAnalyzerExe || 'bsl-analyzer', [
-      'analyze',
-      '--incremental',
-      '-s', dirname(absFile),
-      '--changed-files', absFile,
-      '--format', 'jsonl',
-      '-q',
-    ], { timeout: timeoutMs, windowsHide: true });
-    stdout = res?.stdout || '';
-    if (stdout.includes('{') && !isValidCompleteJsonl(stdout)) {
-      return null;
-    }
-  } catch (err) {
-    if (!isAbortedBslProcessError(err) && typeof err?.stdout === 'string' && isValidCompleteJsonl(err.stdout)) {
-      stdout = err.stdout;
-    } else {
-      return null;
-    }
+  const runRes = await execBslAnalyzerWithCorpus(runner, bslAnalyzerExe || 'bsl-analyzer', [
+    'analyze',
+    '--incremental',
+    '-s', dirname(absFile),
+    '--changed-files', absFile,
+    '--format', 'jsonl',
+    '-q',
+  ], timeoutMs);
+  if (!runRes.okRun) {
+    return null;
   }
-  const parsed = parseBslAnalyzerJsonl(stdout);
+  const parsed = parseBslAnalyzerJsonl(runRes.stdout);
   const errors = [];
   for (const d of parsed) {
     const sev = String(d.severity || '').toLowerCase();
@@ -2122,6 +3062,7 @@ export async function validateBslWithRustAnalyzer(bslFilePath, bslAnalyzerExe, {
       errors.push({
         ...(d.file ? { file: d.file } : { file: absFile }),
         line: d.line,
+        endLine: d.endLine || d.line,
         code: code || 'BSL_ANALYZER_ERROR',
         message: d.message || 'Ошибка синтаксиса BSL',
       });
@@ -2263,12 +3204,29 @@ export async function checkBslOrQuerySnippet(code, options = {}) {
     : wrapBslFragmentForBslAnalyzer(rawCode);
   const includeHints = Boolean(options.includeHints);
   const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 8000;
+  const strictTimeout = Boolean(options.strictTimeout);
+  const allowFastFallback = options.allowFastFallback !== false;
   const bslAnalyzerExe = String(options.bslAnalyzerExe || '').trim();
   const configRoot = String(options.configurationRoot || '').trim();
   const hasMetadataRoot = Boolean(configRoot && existsSync(join(configRoot, 'Configuration.xml')));
   const execRunner = typeof options.execRunner === 'function' ? options.execRunner : execFileAsync;
 
   if (!bslAnalyzerExe || (!options.execRunner && !existsSync(bslAnalyzerExe))) {
+    if (!allowFastFallback) {
+      return {
+        ok: false,
+        mode: effectiveMode,
+        wrapped: prepared.wrapped,
+        engine: 'unavailable',
+        bslCheckDegraded: true,
+        verified: false,
+        errorsCount: 0,
+        warningsCount: 0,
+        errors: [],
+        warnings: [],
+        reason: 'engine_unavailable',
+      };
+    }
     const fast = validateBslSyntaxFast(prepared.source);
     const errors = (fast.errors || []).map((e) => ({
       line: Math.max(1, Math.min(prepared.inputLineCount, Number(e.line || 1) - prepared.lineOffset)),
@@ -2281,6 +3239,8 @@ export async function checkBslOrQuerySnippet(code, options = {}) {
       mode: effectiveMode,
       wrapped: prepared.wrapped,
       engine: 'fast_cleanroom_fallback',
+      bslCheckDegraded: true,
+      verified: false,
       metadataChecked: false,
       skippedMetadataChecks: 0,
       errorsCount: errors.length,
@@ -2301,19 +3261,7 @@ export async function checkBslOrQuerySnippet(code, options = {}) {
       if (useConfigRoot && hasMetadataRoot) {
         cliArgs.push('--configuration-root', configRoot);
       }
-      try {
-        const res = await execRunner(bslAnalyzerExe, cliArgs, { timeout: timeoutMs, windowsHide: true });
-        const out = res?.stdout || '';
-        if (out.includes('{') && !isValidCompleteJsonl(out)) {
-          return { stdout: '', okRun: false, error: 'truncated or malformed JSONL output from bsl-analyzer' };
-        }
-        return { stdout: out, okRun: true };
-      } catch (err) {
-        if (!isAbortedBslProcessError(err) && typeof err?.stdout === 'string' && isValidCompleteJsonl(err.stdout)) {
-          return { stdout: err.stdout, okRun: true };
-        }
-        return { stdout: '', okRun: false, error: err?.message || String(err) };
-      }
+      return execBslAnalyzerWithCorpus(execRunner, bslAnalyzerExe, cliArgs, timeoutMs, { strictTimeout });
     };
 
     let metadataChecked = hasMetadataRoot;
@@ -2323,6 +3271,22 @@ export async function checkBslOrQuerySnippet(code, options = {}) {
       runRes = await runAnalyze(false);
     }
     if (!runRes.okRun) {
+      if (!allowFastFallback) {
+        return {
+          ok: false,
+          mode: effectiveMode,
+          wrapped: prepared.wrapped,
+          engine: 'unavailable',
+          bslCheckDegraded: true,
+          verified: false,
+          errorsCount: 0,
+          warningsCount: 0,
+          errors: [],
+          warnings: [],
+          reason: /timeout|killed|ETIMEDOUT/i.test(String(runRes.error || '')) ? 'timeout' : 'analyzer_failed',
+          error: runRes.error || 'unknown',
+        };
+      }
       const fast = validateBslSyntaxFast(prepared.source);
       const errors = (fast.errors || []).map((e) => ({
         line: Math.max(1, Math.min(prepared.inputLineCount, Number(e.line || 1) - prepared.lineOffset)),
@@ -2335,6 +3299,8 @@ export async function checkBslOrQuerySnippet(code, options = {}) {
         mode: effectiveMode,
         wrapped: prepared.wrapped,
         engine: 'fast_cleanroom_fallback',
+        bslCheckDegraded: true,
+        verified: false,
         metadataChecked: false,
         skippedMetadataChecks: 0,
         errorsCount: errors.length,
@@ -2415,6 +3381,106 @@ export async function checkBslOrQuerySnippet(code, options = {}) {
       // ignore temp cleanup errors
     }
   }
+}
+
+function raceWithDeadline(promise, timeoutMs) {
+  const safeMs = Math.max(10, Number(timeoutMs) || 2500);
+  let timer = null;
+  const timeoutPromise = new Promise((resolveTimeout) => {
+    timer = setTimeout(() => resolveTimeout({ __timedOut: true }), safeMs);
+  });
+  return Promise.race([
+    Promise.resolve(promise).then((value) => ({ __timedOut: false, value })),
+    timeoutPromise,
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+/**
+ * Real Rust pre-write BSL gate (P-36a):
+ * - Primary engine: Rust `bsl-analyzer` (strictTimeout, catches `X = ;`, unclosed `If`, zero false positives on `Async Procedure`).
+ * - Single end-to-end deadline (default 2500ms); never blocks and never returns `verified: true` when engines are unavailable or time out (`status: 'unverified'`).
+ */
+export async function runPreWriteBslCheck(rawOptions = {}) {
+  const opts = rawOptions && typeof rawOptions === 'object' ? rawOptions : {};
+  const code = opts.code;
+  const bslAnalyzerExe = safeStr(opts.bslAnalyzerExe);
+  const execRunner = typeof opts.execRunner === 'function' ? opts.execRunner : null;
+  const rustBslEnabled = opts.rustBslEnabled !== false;
+  const timeoutMs = opts.timeoutMs ?? 2500;
+
+  const src = safeStr(code);
+  if (!src.trim()) {
+    return { status: 'verified', engine: 'empty', verified: true, errors: [] };
+  }
+
+  const totalBudgetMs = Math.max(50, Number(timeoutMs) || 2500);
+  const deadlineAt = Date.now() + totalBudgetMs;
+  const remainingMs = () => deadlineAt - Date.now();
+
+  let rustVerified = false;
+  let rustTimedOut = false;
+
+  const canRunRust = rustBslEnabled && (
+    typeof execRunner === 'function'
+    || (Boolean(bslAnalyzerExe) && existsSync(bslAnalyzerExe))
+  );
+
+  if (canRunRust && remainingMs() > 20) {
+    const rustRace = await raceWithDeadline(
+      checkBslOrQuerySnippet(src, {
+        mode: 'bsl',
+        bslAnalyzerExe: bslAnalyzerExe || 'bsl-analyzer',
+        execRunner,
+        timeoutMs: Math.max(20, remainingMs()),
+        strictTimeout: true,
+        allowFastFallback: false,
+      }),
+      remainingMs(),
+    );
+
+    if (rustRace.__timedOut) {
+      rustTimedOut = true;
+    } else {
+      const rustRes = rustRace.value;
+      if (rustRes?.engine === 'rust_bsl_analyzer') {
+        const allDiags = [
+          ...(Array.isArray(rustRes.errors) ? rustRes.errors : []),
+          ...(Array.isArray(rustRes.warnings) ? rustRes.warnings : []),
+        ];
+        const syntaxErrors = allDiags.filter((d) => isSyntaxFatalDiagnostic(d));
+        if (syntaxErrors.length > 0) {
+          return {
+            status: 'syntax_error',
+            engine: 'rust_bsl_analyzer',
+            verified: false,
+            errors: syntaxErrors.slice(0, 5),
+          };
+        }
+        rustVerified = true;
+      } else if (rustRes?.reason === 'timeout') {
+        rustTimedOut = true;
+      }
+    }
+  }
+
+  if (rustVerified) {
+    return {
+      status: 'verified',
+      engine: 'rust_bsl_analyzer',
+      verified: true,
+      errors: [],
+    };
+  }
+
+  return {
+    status: 'unverified',
+    engine: 'unavailable',
+    verified: false,
+    reason: rustTimedOut ? 'timeout' : 'engine_unavailable',
+    errors: [],
+  };
 }
 
 const BSL_WALK_SKIP_DIRS = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.idea', '.vscode']);
@@ -2698,20 +3764,17 @@ export async function checkBslPathWithRustAnalyzer(targetPathInput, options = {}
     );
   }
 
+  const attemptErrors = [];
   const runAnalyze = async (cliArgs, customTimeoutMs = timeoutMs) => {
-    try {
-      const res = await execRunner(bslAnalyzerExe || 'bsl-analyzer', cliArgs, { timeout: customTimeoutMs, windowsHide: true });
-      const out = res?.stdout || '';
-      if (out.includes('{') && !isValidCompleteJsonl(out)) {
-        return { stdout: '', okRun: false, error: 'truncated or malformed JSONL output from bsl-analyzer' };
-      }
-      return { stdout: out, okRun: true };
-    } catch (err) {
-      if (!isAbortedBslProcessError(err) && typeof err?.stdout === 'string' && isValidCompleteJsonl(err.stdout)) {
-        return { stdout: err.stdout, okRun: true };
-      }
-      return { stdout: '', okRun: false, error: err?.message || String(err) };
+    const res = await execBslAnalyzerWithCorpus(execRunner, bslAnalyzerExe || 'bsl-analyzer', cliArgs, customTimeoutMs);
+    if (!res.okRun) {
+      const error = res.error || 'unknown';
+      const withMeta = cliArgs.includes('--configuration-root')
+        || (cliArgs.includes('--incremental') && cliArgs.includes('-s') && effectiveConfigRoot && cliArgs.includes(effectiveConfigRoot));
+      const mode = withMeta ? 'с метаданными' : (cliArgs.includes('--changed-files') ? 'по файлу' : 'по каталогу');
+      if (!attemptErrors.some((e) => e.error === error)) attemptErrors.push({ mode, error });
     }
+    return res;
   };
 
   let metadataChecked = false;
@@ -2777,11 +3840,13 @@ export async function checkBslPathWithRustAnalyzer(targetPathInput, options = {}
       runRes = await runAnalyze(['analyze', '-s', effectiveScanDir, '--format', 'jsonl', '-q'], timeoutMs);
     }
     if (!runRes.okRun) {
-      return runFastFallback(
-        `Запуск bsl-analyzer завершился ошибкой (${runRes.error || 'unknown'}) — выполнена базовая синтаксическая проверка.`,
+      const attemptsText = attemptErrors.map((e) => `${e.mode}: ${e.error}`).join(' | ');
+      const fallback = runFastFallback(
+        `Запуск bsl-analyzer завершился ошибкой (${attemptsText || runRes.error || 'unknown'}) — выполнена базовая синтаксическая проверка.`,
         'analyzer_failed',
         'degraded',
       );
+      return { ...fallback, analyzerErrors: attemptErrors.slice(0, 5) };
     }
   } finally {
     if (uncTempDir && existsSync(uncTempDir)) {
@@ -2806,6 +3871,7 @@ export async function checkBslPathWithRustAnalyzer(targetPathInput, options = {}
     const item = {
       file: formatRelFile(d.file),
       line: Number(d.line || 1),
+      endLine: Number(d.endLine || d.line || 1),
       column: Number(d.column || 1),
       code: codeId,
       severity: d.severity,
@@ -2820,27 +3886,57 @@ export async function checkBslPathWithRustAnalyzer(targetPathInput, options = {}
     }
   }
 
+  // Filter by diff scope BEFORE any count truncation so in-scope diagnostics & ParseError are never lost
+  const scopeMode = options.scopeMode || 'full';
+  const changeScope = options.changeScope || null;
+  const isPartialScope = Boolean(changeScope && scopeMode !== 'full');
+  const fullErrorsCount = errors.length;
+  let finalErrors = errors;
+  let finalWarnings = warnings;
+  let finalHints = hints;
+  let outOfScopeCount = 0;
+  if (isPartialScope) {
+    const errScoped = filterDiagnosticsByScope(errors, changeScope, { mode: scopeMode });
+    const warnScoped = filterDiagnosticsByScope(warnings, changeScope, { mode: scopeMode });
+    const hintScoped = includeHints ? filterDiagnosticsByScope(hints, changeScope, { mode: scopeMode }) : { inScope: [], outOfScopeCount: 0 };
+    finalErrors = errScoped.inScope;
+    finalWarnings = warnScoped.inScope;
+    finalHints = hintScoped.inScope;
+    outOfScopeCount = errScoped.outOfScopeCount + warnScoped.outOfScopeCount + hintScoped.outOfScopeCount;
+  }
+
+  // Prioritize syntax-fatal errors (ParseError) before truncation so they are never pushed past index 50
+  const prioritizedErrors = [...finalErrors].sort((a, b) => {
+    const af = isSyntaxFatalDiagnostic(a) ? 0 : 1;
+    const bf = isSyntaxFatalDiagnostic(b) ? 0 : 1;
+    return af - bf;
+  });
+
+  const maxItems = options.compact ? 20 : 50;
+
   return {
-    ok: errors.length === 0,
-    verified: errors.length === 0,
+    ok: finalErrors.length === 0,
+    verified: !isPartialScope && finalErrors.length === 0,
     mode: 'path',
     engine: 'rust_bsl_analyzer',
-    checkLevel: 'full',
+    checkLevel: isPartialScope ? 'scoped' : 'full',
+    ...(isPartialScope ? { partialScope: true, fullErrorsCount, scope: scopeMode, outOfScopeCount } : {}),
     bslCheckDegraded: false,
     fallbackReason: null,
     ...(uncCopied ? { uncCopiedToTemp: true } : {}),
     targetPath: absTarget,
+    resolvedPath: absTarget,
     scanDir,
     filesChecked: bslFiles.length,
     checkedFiles,
     checkedFileHashes,
     metadataChecked,
     skippedMetadataChecks,
-    errorsCount: errors.length,
-    warningsCount: warnings.length,
-    errors: errors.slice(0, 50),
-    warnings: warnings.slice(0, 50),
-    ...(includeHints ? { hints: hints.slice(0, 50) } : {}),
+    errorsCount: finalErrors.length,
+    warningsCount: finalWarnings.length,
+    errors: prioritizedErrors.slice(0, maxItems),
+    warnings: finalWarnings.slice(0, maxItems),
+    ...(includeHints ? { hints: finalHints.slice(0, maxItems) } : {}),
     note: metadataChecked
       ? `Проверено Rust bsl-analyzer (${bslFiles.length} файлов BSL) с учётом метаданных конфигурации.`
       : `Проверено Rust bsl-analyzer (${bslFiles.length} файлов BSL: синтаксис BSL и языка запросов).`,
@@ -2848,25 +3944,64 @@ export async function checkBslPathWithRustAnalyzer(targetPathInput, options = {}
 }
 
 export function reconstructProspectiveBslContent(toolName, args, filePath) {
+  let currentText = '';
   const name = String(toolName || '').toLowerCase();
-  if (name === 'write' || name === 'write_file' || name === 'create_file') {
-    const content = args?.content ?? args?.text ?? args?.CodeContent;
-    return typeof content === 'string' ? content : null;
-  }
-  if ((name === 'edit' || name === 'edit_file' || name === 'replace_file_content') && filePath && existsSync(filePath)) {
-    const oldStr = args?.old_string ?? args?.oldString ?? args?.oldText ?? args?.TargetContent;
-    const newStr = args?.new_string ?? args?.newString ?? args?.newText ?? args?.ReplacementContent;
-    if (typeof oldStr === 'string' && typeof newStr === 'string') {
-      try {
-        const cur = readFileSync(filePath, 'utf8');
-        if (cur.includes(oldStr)) {
-          return (args?.replace_all || args?.AllowMultiple) ? cur.split(oldStr).join(newStr) : cur.replace(oldStr, newStr);
-        }
-      } catch {
-        return null;
-      }
+  if (name === 'edit' || name === 'edit_file' || name === 'replace_file_content') {
+    if (!filePath || !existsSync(filePath)) return null;
+    try {
+      currentText = readFileSync(filePath, 'utf8');
+    } catch {
+      return null;
     }
   }
+  const res = reconstructProspectiveBslContentPure(currentText, toolName, args);
+  return res.ok ? res.content : null;
+}
+
+/**
+ * Build a concise `<system-reminder>` when the effective session role or 1C mode
+ * differs from the frozen system prompt captured at Turn 1.
+ */
+export function buildSessionRoleSyncReminder(sessionDecision, frozenSystemText = '') {
+  if (!sessionDecision || typeof sessionDecision !== 'object') return null;
+  const frozenText = String(frozenSystemText || '');
+  const hasFrozen1cBlock = frozenText.includes('Политика разработки и проверки 1С (open-1c-ai-kit)')
+    || frozenText.includes('Карта инструментов 1С (open-1c-ai-kit)');
+  const role = sessionDecision.role || null;
+  const presetId = String(sessionDecision.sessionPresetId || '').trim();
+
+  if (sessionDecision.isOnecActive && role) {
+    const roleId = String(role.id || role.key || '').trim();
+    const roleName = String(role.name || role.title || roleId).trim();
+    const matchesFrozen = hasFrozen1cBlock
+      && ((roleId && (frozenText.includes(`\`${roleId}\``) || frozenText.includes(`id: ${roleId}`)))
+        || (roleName && frozenText.includes(`**${roleName}**`)));
+    if (matchesFrozen) return null;
+
+    const lines = [
+      '<system-reminder>',
+      `Смена роли в текущей сессии: активная роль изменена на «${roleName}» (id: ${roleId}${role.badge ? `, ${role.badge}` : ''}).`,
+      `Предыдущая роль из начала сессии больше не действует — с этого хода считай активной именно «${roleName}» (${roleId}) и следуй её правилам:`,
+      role.systemPrompt || role.prompt ? String(role.systemPrompt || role.prompt).trim() : '',
+    ].filter(Boolean);
+
+    if (presetId && presetId !== 'standard' && role.presetId && presetId !== role.presetId) {
+      lines.push(
+        `Примечание: набор инструментов пресета DSH остаётся привязанным к «${presetId}» до открытия нового чата, но текущая роль и правила в этом чате — «${roleName}» (${roleId}).`,
+      );
+    }
+    lines.push('</system-reminder>');
+    return lines.join('\n');
+  }
+
+  if (!sessionDecision.isOnecActive && hasFrozen1cBlock) {
+    return [
+      '<system-reminder>',
+      'Смена режима в текущей сессии: режим 1С отключён для этого чата (нейтральный режим без 1С). Предыдущая 1С-роль больше не активна.',
+      '</system-reminder>',
+    ].join('\n');
+  }
+
   return null;
 }
 
@@ -2944,9 +4079,12 @@ export function installOnecGuards(ctx, {
   getBslAnalyzerPath = null,
   getSessionToggles = () => ({ rustBslEnabled: true, devLintEnabled: true }),
   bslExecRunner = null,
+  preWriteBslChecker = null,
   externalLintChecker = null,
   developerLintChecker = null,
+  hasActiveBackgroundJobs = () => false,
   isOnecContextActive = () => true,
+  resolveSessionContext = null,
   resolveWorkspaceRoot = null,
   onFileModified = null,
   onEvidence = null,
@@ -2955,12 +4093,27 @@ export function installOnecGuards(ctx, {
 } = {}) {
   const cleanups = [];
   const bomSnapshots = new Map();
+  const preWriteSnapshots = new Map();
+  const lastChangeScopeBySessionFile = new Map();
   const turnActivityBySession = new Map();
   const lintRepeatBySession = new Map();
   const loopTracker = new ToolLoopTracker();
   const compactTracker = new PostCompactTracker();
   const streamRules = new StreamRulesEngine({ rulesDir: getKitRulesDir?.() || BUNDLED_RULES_DIR });
   const llmScope = createLlmStreamOptionsScope();
+
+  const makePreWriteSnapKey = (sid, callId, filePath) => {
+    const base = `${String(sid || 'default')}::${resolve(String(filePath || '')).toLowerCase()}`;
+    return callId ? `${base}::${String(callId)}` : base;
+  };
+  const makeSessionFileKey = (sid, filePath) => `${String(sid || 'default')}::${resolve(String(filePath || '')).toLowerCase()}`;
+  const getLastChangeScope = (sid, filePath, expectedSha256 = '') => {
+    if (!filePath) return null;
+    const rec = lastChangeScopeBySessionFile.get(makeSessionFileKey(sid, filePath)) || null;
+    if (!rec) return null;
+    if (expectedSha256 && rec.afterSha256 && rec.afterSha256 !== expectedSha256) return null;
+    return rec;
+  };
 
   const resolveBslPath = () => {
     if (typeof getBslAnalyzerPath === 'function') return String(getBslAnalyzerPath() || '').trim();
@@ -3022,6 +4175,12 @@ export function installOnecGuards(ctx, {
     for (const k of [...bomSnapshots.keys()]) {
       if (k.startsWith(prefix)) bomSnapshots.delete(k);
     }
+    for (const k of [...preWriteSnapshots.keys()]) {
+      if (k.startsWith(prefix)) preWriteSnapshots.delete(k);
+    }
+    for (const k of [...lastChangeScopeBySessionFile.keys()]) {
+      if (k.startsWith(prefix)) lastChangeScopeBySessionFile.delete(k);
+    }
   };
 
   const recordTurnActivity = (sid, kind, detail) => {
@@ -3067,11 +4226,26 @@ export function installOnecGuards(ctx, {
     const onecActive = checkOnecActive({ sessionId, agent: exec?.agent || null, workspaceRoot: sessionWsRoot });
     const wsRoot = sessionWsRoot || (onecActive ? getProjectRoot() : '');
 
-    // P-04: Tool Loop Guard (universal)
+    const lowerName = toolName.toLowerCase();
+    const targetPath = extractTargetFilePath(lowerName, args, wsRoot);
+
+    // P-04: Tool Loop Guard (universal + FileRevertGuard + ToolRepeatGuard + active-jobs lenient mode)
     if (guards.toolLoopGuard) {
-      const loopHit = loopTracker.checkBeforeCall(sessionId, toolName, args);
+      let activeBg = false;
+      try {
+        activeBg = Boolean(hasActiveBackgroundJobs(sessionId));
+      } catch {
+        activeBg = false;
+      }
+      const loopHit = loopTracker.checkBeforeCall(sessionId, toolName, args, {
+        hasActiveBackgroundJobs: activeBg,
+        targetPath,
+      });
       if (loopHit?.blocked) {
         return { kind: 'deny', reason: loopHit.reason };
+      }
+      if (loopHit?.warn) {
+        recordTurnActivity(sessionId, 'guard', loopHit.reason);
       }
     }
 
@@ -3083,40 +4257,132 @@ export function installOnecGuards(ctx, {
       }
     }
 
-    const lowerName = toolName.toLowerCase();
-    const targetPath = extractTargetFilePath(lowerName, args, wsRoot);
-
     if (WRITE_TOOL_NAMES.has(lowerName) && targetPath) {
-      // P-05: Vendor Support Guard (ParentConfigurations.bin)
+      const callId = String(exec?.callId || exec?.id || '').trim();
+      const normalizedTargetPath = stripNtfsAdsSuffix(targetPath);
+      const targetExt = extname(normalizedTargetPath).toLowerCase();
+
+      // P-05: Vendor Support Guard (ParentConfigurations.bin v6)
       if (onecActive && guards.supportGuard) {
-        const supHit = checkVendorSupportGuard(targetPath);
+        const supHit = checkVendorSupportGuard(normalizedTargetPath);
         if (supHit?.protected) {
-          recordTurnActivity(sessionId, 'guard', `Замок поддержки поставщика: ${supHit.object || targetPath}`);
+          recordTurnActivity(sessionId, 'guard', `Замок поддержки поставщика: ${supHit.object || normalizedTargetPath}`);
           return { kind: 'deny', reason: supHit.reason };
         }
-      }
-
-      // P-33: Soft first-attempt steering for raw Form.xml edit
-      if (onecActive && guards.dynamicRules) {
-        const formHit = streamRules.checkRawFormXmlSteering(sessionId, lowerName, targetPath);
-        if (formHit?.blocked) {
-          recordTurnActivity(sessionId, 'guard', `Рекомендация cc-1c-skills для формы: ${targetPath}`);
-          return { kind: 'deny', reason: formHit.reason };
+        if (supHit?.warning) {
+          recordTurnActivity(sessionId, 'guard', supHit.warning);
         }
       }
 
-      // P-36a: Optional pre-write rejectInvalidBsl (OFF by default)
-      if (onecActive && guards.rejectInvalidBsl && BSL_EXTENSIONS.has(extname(targetPath).toLowerCase())) {
-        const prospective = reconstructProspectiveBslContent(lowerName, args, targetPath);
-        if (typeof prospective === 'string') {
-          const check = validateBslSyntaxFast(prospective);
-          if (!check.ok) {
-            const topErrors = check.errors.slice(0, 5).map((e) => `строка ${e.line} [${e.code}]: ${e.message}`).join('\n');
-            recordTurnActivity(sessionId, 'guard', `Отклонена запись битого BSL (${targetPath}): ${check.errors[0]?.code || 'syntax'}`);
-            return {
-              kind: 'deny',
-              reason: `[Проверка BSL] Запись в «${targetPath}» отклонена из-за синтаксических ошибок BSL:\n${topErrors}`,
-            };
+      // P-33: Metadata XML / EDT Guard (`warn` | `deny` | `off`), independent of `dynamicRules: false`
+      if (onecActive && guards.metadataXmlGuard !== 'off') {
+        const metaHit = streamRules.evaluateMetadataXmlGuard(sessionId, lowerName, args, normalizedTargetPath, {
+          mode: guards.metadataXmlGuard,
+          workspaceRoot: wsRoot,
+        });
+        if (metaHit?.blocked) {
+          recordTurnActivity(sessionId, 'guard', `Metadata XML Guard (${metaHit.mode}, ${metaHit.category}): ${normalizedTargetPath}`);
+          return { kind: 'deny', reason: metaHit.reason };
+        }
+      }
+
+      // Capture pre-write baseline snapshot for .bsl/.os (2 MiB cap for diff-scope; 16 MiB cap for edit pre-write gate)
+      const isFullWriteTool = lowerName === 'write' || lowerName === 'write_file' || lowerName === 'create_file';
+      let bslBeforeText = '';
+      let bslExisted = false;
+      let bslBeforeSha = '';
+      let bslPreWriteText = null;
+      let bslTooLargeForPreWrite = false;
+      if (onecActive && BSL_EXTENSIONS.has(targetExt)) {
+        const SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024;
+        const PRE_WRITE_MAX_BYTES = 16 * 1024 * 1024;
+        if (existsSync(normalizedTargetPath)) {
+          try {
+            const st = statSync(normalizedTargetPath);
+            if (st.isFile()) {
+              if (st.size <= SNAPSHOT_MAX_BYTES) {
+                bslBeforeText = readFileSync(normalizedTargetPath, 'utf8');
+                bslPreWriteText = bslBeforeText;
+                bslExisted = true;
+                bslBeforeSha = createHash('sha256').update(Buffer.from(bslBeforeText, 'utf8')).digest('hex');
+              } else if (!isFullWriteTool && guards.rejectInvalidBsl && st.size <= PRE_WRITE_MAX_BYTES) {
+                bslPreWriteText = readFileSync(normalizedTargetPath, 'utf8');
+              } else if (!isFullWriteTool && guards.rejectInvalidBsl && st.size > PRE_WRITE_MAX_BYTES) {
+                bslTooLargeForPreWrite = true;
+              }
+            }
+          } catch {
+            // ignore unreadable pre-write snapshot
+          }
+        }
+        const snapKey = makePreWriteSnapKey(sessionId, callId, normalizedTargetPath);
+        preWriteSnapshots.set(snapKey, {
+          existed: bslExisted,
+          beforeText: bslBeforeText,
+          beforeSha256: bslBeforeSha,
+          createdAt: Date.now(),
+        });
+        if (preWriteSnapshots.size > 200) {
+          const oldestKey = preWriteSnapshots.keys().next().value;
+          preWriteSnapshots.delete(oldestKey);
+        }
+      }
+
+      // P-36a: Optional real Rust pre-write BSL gate (OFF by default, opt-in)
+      if (onecActive && guards.rejectInvalidBsl && BSL_EXTENSIONS.has(targetExt)) {
+        if (!isFullWriteTool && bslTooLargeForPreWrite) {
+          recordTurnActivity(sessionId, 'guard', `Pre-write BSL check unverified (file_too_large): ${basename(normalizedTargetPath)}`);
+        } else {
+          const currentTextForReconstruct = isFullWriteTool
+            ? ''
+            : (typeof bslPreWriteText === 'string' ? bslPreWriteText : (existsSync(normalizedTargetPath) ? null : ''));
+          const reconstructed = reconstructProspectiveBslContentPure(
+            currentTextForReconstruct,
+            lowerName,
+            args,
+          );
+          if (!reconstructed.ok) {
+            recordTurnActivity(sessionId, 'guard', `Pre-write BSL check unverified (${reconstructed.reason || 'reconstruction_failed'}): ${basename(normalizedTargetPath)}`);
+          } else if (typeof reconstructed.content === 'string') {
+            let check = null;
+            try {
+              if (typeof preWriteBslChecker === 'function') {
+                check = await preWriteBslChecker({
+                  code: reconstructed.content,
+                  fileName: basename(normalizedTargetPath),
+                  filePath: normalizedTargetPath,
+                  timeoutMs: 2500,
+                });
+              } else {
+                const bslExe = resolveBslPath();
+                check = await runPreWriteBslCheck({
+                  code: reconstructed.content,
+                  fileName: basename(normalizedTargetPath),
+                  bslAnalyzerExe: bslExe,
+                  execRunner: bslExecRunner,
+                  rustBslEnabled: resolveToggles().rustBslEnabled,
+                  timeoutMs: 2500,
+                });
+              }
+            } catch {
+              check = { status: 'unverified', reason: 'checker_error', verified: false, errors: [] };
+            }
+
+            if (check?.status === 'syntax_error' && Array.isArray(check.errors) && check.errors.length > 0) {
+              preWriteSnapshots.delete(makePreWriteSnapKey(sessionId, callId, normalizedTargetPath));
+              const topErrors = check.errors
+                .slice(0, 5)
+                .map((e) => `строка ${e.line || 1} [${e.code || 'ParseError'}]: ${e.message}`)
+                .join('\n');
+              recordTurnActivity(sessionId, 'guard', `Отклонена запись битого BSL (${normalizedTargetPath}): ${check.errors[0]?.code || 'ParseError'}`);
+              return {
+                kind: 'deny',
+                reason: `[Проверка BSL] Запись в «${normalizedTargetPath}» отклонена из-за синтаксических ошибок BSL:\n${topErrors}`,
+              };
+            }
+            if (check?.status === 'unverified') {
+              recordTurnActivity(sessionId, 'guard', `Pre-write BSL check unverified (${check.reason || 'unavailable'}): ${basename(normalizedTargetPath)}`);
+            }
           }
         }
       }
@@ -3179,6 +4445,10 @@ export function installOnecGuards(ctx, {
     const wsRoot = sessionWsRoot || (onecActive ? getProjectRoot() : '');
     const targetPath = extractTargetFilePath(lowerName, args, wsRoot);
     const extraContexts = [];
+    const callId = String(exec?.callId || exec?.id || '').trim();
+    if (result?.isError && WRITE_TOOL_NAMES.has(lowerName) && targetPath) {
+      preWriteSnapshots.delete(makePreWriteSnapKey(sessionId, callId, stripNtfsAdsSuffix(targetPath)));
+    }
 
     if (!result?.isError) {
       // P-01: Restore UTF-8 BOM + CRLF on .bsl/.os/.xml/.mdo when pre-execute could not normalize (1C-only)
@@ -3210,36 +4480,100 @@ export function installOnecGuards(ctx, {
         }
       }
 
-      // Track modified file in Evidence Ledger, Post-Compact tracker (1C-only) & Turn Activity
+      // Track modified file in Evidence Ledger, FileRevertGuard, Post-Compact tracker (1C-only) & Turn Activity
       if (WRITE_TOOL_NAMES.has(lowerName) && targetPath && existsSync(targetPath)) {
-        if (onecActive && guards.postCompactRestore) compactTracker.recordFile(sessionId, targetPath);
-        recordTurnActivity(sessionId, 'file', targetPath);
-        if (typeof fileModifiedHook === 'function') {
-          try { fileModifiedHook(sessionId, targetPath); } catch { /* ignore */ }
+        const normalizedTargetPath = stripNtfsAdsSuffix(targetPath);
+        const writtenExt = extname(normalizedTargetPath).toLowerCase();
+        const isWrittenBsl = BSL_EXTENSIONS.has(writtenExt);
+        let writtenText = null;
+        let postChangeScope = null;
+        let postScopeMode = 'full';
+
+        if (isWrittenBsl) {
+          const snapKeyWithCall = makePreWriteSnapKey(sessionId, callId, normalizedTargetPath);
+          const snapKeyFallback = makePreWriteSnapKey(sessionId, '', normalizedTargetPath);
+          const preSnap = preWriteSnapshots.get(snapKeyWithCall) || preWriteSnapshots.get(snapKeyFallback) || null;
+          preWriteSnapshots.delete(snapKeyWithCall);
+          if (snapKeyFallback !== snapKeyWithCall) preWriteSnapshots.delete(snapKeyFallback);
+
+          try {
+            const st = statSync(normalizedTargetPath);
+            if (st.isFile() && st.size <= 2 * 1024 * 1024) {
+              writtenText = readFileSync(normalizedTargetPath, 'utf8');
+            }
+          } catch {
+            writtenText = null;
+          }
+
+          if (typeof writtenText === 'string' && preSnap?.existed && typeof preSnap.beforeText === 'string') {
+            postChangeScope = computeBslChangeScope(preSnap.beforeText, writtenText, { mode: 'method' });
+            postScopeMode = 'method';
+            const afterSha256 = createHash('sha256').update(Buffer.from(writtenText, 'utf8')).digest('hex');
+            const sfKey = makeSessionFileKey(sessionId, normalizedTargetPath);
+            lastChangeScopeBySessionFile.set(sfKey, {
+              afterSha256,
+              changeScope: postChangeScope,
+              updatedAt: Date.now(),
+            });
+            if (lastChangeScopeBySessionFile.size > 200) {
+              const oldest = lastChangeScopeBySessionFile.keys().next().value;
+              lastChangeScopeBySessionFile.delete(oldest);
+            }
+          }
         }
 
-        // Soft post-write Rust bsl-analyzer diagnostics on .bsl/.os (non-blocking, 1C-only, respects sessionToggles)
-        if (onecActive && BSL_EXTENSIONS.has(extname(targetPath).toLowerCase())) {
+        if (guards.toolLoopGuard) {
+          try {
+            const textForHash = typeof writtenText === 'string' ? writtenText : readFileSync(normalizedTargetPath, 'utf8');
+            loopTracker.recordFileWriteHash(sessionId, normalizedTargetPath, hashNormalizedText(textForHash));
+          } catch {
+            // non-fatal
+          }
+        }
+
+        if (onecActive && guards.postCompactRestore) {
+          const changedText = String(args?.new_string || args?.newString || args?.newText || args?.ReplacementContent || args?.content || '');
+          compactTracker.recordFile(sessionId, normalizedTargetPath, {
+            action: 'write',
+            changedText,
+            methods: postChangeScope?.touchedMethodNames || [],
+          });
+        }
+        recordTurnActivity(sessionId, 'file', normalizedTargetPath);
+        if (typeof fileModifiedHook === 'function') {
+          try { fileModifiedHook(sessionId, normalizedTargetPath); } catch { /* ignore */ }
+        }
+
+        // Soft post-write Rust bsl-analyzer diagnostics on .bsl/.os (non-blocking, diff-scoped, 1C-only, respects sessionToggles)
+        if (onecActive && isWrittenBsl) {
           if (toggles.rustBslEnabled) {
             try {
               const bslExe = resolveBslPath();
               if (typeof bslExecRunner === 'function' || (bslExe && existsSync(bslExe))) {
-                const postBsl = await validateBslWithRustAnalyzer(targetPath, bslExe, {
+                const postBsl = await validateBslWithRustAnalyzer(normalizedTargetPath, bslExe, {
                   timeoutMs: 3000,
                   execRunner: bslExecRunner,
                 });
-                if (postBsl && !postBsl.ok && postBsl.errors.length > 0) {
-                  const top = postBsl.errors
-                    .slice(0, 5)
-                    .map((e) => `- строка ${e.line} [${e.code}]: ${e.message}`)
-                    .join('\n');
-                  extraContexts.push(
-                    makeUserTextMessage(
-                      `[Rust bsl-analyzer] В записанном файле «${basename(targetPath)}» найдены синтаксические ошибки BSL (${postBsl.errors.length}):\n${top}\nИсправь ошибки и перепроверь через onec_check_bsl(path: "${targetPath}").`,
-                      'plugin:open-1c-ai-kit:post-write-bsl',
-                    ),
-                  );
-                  recordTurnActivity(sessionId, 'guard', `Post-write bsl-analyzer нашёл ${postBsl.errors.length} ошибок в ${basename(targetPath)}`);
+                if (postBsl && Array.isArray(postBsl.errors) && postBsl.errors.length > 0) {
+                  const scopedBsl = postChangeScope
+                    ? filterDiagnosticsByScope(postBsl.errors, postChangeScope, { mode: postScopeMode })
+                    : { inScope: postBsl.errors, outOfScopeCount: 0 };
+                  if (scopedBsl.inScope.length > 0) {
+                    const top = scopedBsl.inScope
+                      .slice(0, 5)
+                      .map((e) => `- строка ${e.line} [${e.code}]: ${e.message}`)
+                      .join('\n');
+                    const outNote = scopedBsl.outOfScopeCount > 0
+                      ? `\n(+ ${scopedBsl.outOfScopeCount} существующих вне изменённых методов)`
+                      : '';
+                    extraContexts.push(
+                      makeUserTextMessage(
+                        `[Rust bsl-analyzer] В записанном файле «${basename(normalizedTargetPath)}» найдены синтаксические ошибки BSL (${scopedBsl.inScope.length}):\n${top}${outNote}\nИсправь ошибки и перепроверь через onec_check_bsl(path: "${normalizedTargetPath}").`,
+                        'plugin:open-1c-ai-kit:post-write-bsl',
+                      ),
+                    );
+                    recordTurnActivity(sessionId, 'guard', `Post-write bsl-analyzer нашёл ${scopedBsl.inScope.length} ошибок в ${basename(normalizedTargetPath)}`);
+                  }
                 }
               }
             } catch {
@@ -3249,12 +4583,12 @@ export function installOnecGuards(ctx, {
 
           // Static check for `Новый ОписаниеОповещения("...")` missing `Экспорт`
           try {
-            const bslText = readFileSync(targetPath, 'utf8');
+            const bslText = typeof writtenText === 'string' ? writtenText : readFileSync(normalizedTargetPath, 'utf8');
             const { callbackNames, missingExport } = checkNotifyDescriptionExports(bslText);
             if (missingExport.length > 0) {
               extraContexts.push(
                 makeUserTextMessage(
-                  `[1С ОписаниеОповещения] Обработчики без модификатора «Экспорт» в «${basename(targetPath)}»: ${missingExport.join(', ')}. В 1С обработчик ОписаниеОповещения обязан быть «Экспорт». Также сверь точное количество параметров каждого обработчика (${callbackNames.join(', ')}) со справкой платформы через mcp__onec_lite__platform_search → platform_get_document.`,
+                  `[1С ОписаниеОповещения] Обработчики без модификатора «Экспорт» в «${basename(normalizedTargetPath)}»: ${missingExport.join(', ')}. В 1С обработчик ОписаниеОповещения обязан быть «Экспорт». Также сверь точное количество параметров каждого обработчика (${callbackNames.join(', ')}) со справкой платформы через mcp__onec_lite__platform_search → platform_get_document.`,
                   'plugin:open-1c-ai-kit:notify-export-check',
                 ),
               );
@@ -3264,18 +4598,21 @@ export function installOnecGuards(ctx, {
           }
         }
 
-        // Optional post-write external lint diagnostics on .bsl/.os/.xml (1C-only, respects sessionToggles)
-        const writtenExt = extname(targetPath).toLowerCase();
-        if (onecActive && toggles.devLintEnabled && typeof lintChecker === 'function' && (BSL_EXTENSIONS.has(writtenExt) || writtenExt === '.xml')) {
+        // Optional post-write external lint diagnostics on .bsl/.os/.xml (diff-scoped for BSL, 1C-only, respects sessionToggles)
+        if (onecActive && toggles.devLintEnabled && typeof lintChecker === 'function' && (isWrittenBsl || writtenExt === '.xml')) {
           try {
             const devLint = await lintChecker({
-              filePath: targetPath,
+              filePath: normalizedTargetPath,
               workspaceRoot: wsRoot || sessionWsRoot || getProjectRoot() || '',
               sessionId,
             });
-            const findings = Array.isArray(devLint?.findings) ? devLint.findings : [];
-            const blocking = findings.filter((f) => f.blocking);
-            const warnings = findings.filter((f) => !f.blocking);
+            const rawFindings = Array.isArray(devLint?.findings) ? devLint.findings : [];
+            const scopedFindings = (isWrittenBsl && postChangeScope)
+              ? filterDiagnosticsByScope(rawFindings, postChangeScope, { mode: postScopeMode })
+              : { inScope: rawFindings, outOfScopeCount: 0 };
+            const findings = scopedFindings.inScope;
+            const blocking = findings.filter((f) => f.blocking || isSyntaxFatalDiagnostic(f));
+            const warnings = findings.filter((f) => !f.blocking && !isSyntaxFatalDiagnostic(f));
             const important = blocking.length > 0 ? blocking : warnings.filter((f) => /^(?:FORM_|QUERY_|XML_)/.test(String(f.rule || '')));
             if (important.length > 0) {
               let sessCounts = lintRepeatBySession.get(sessionId);
@@ -3285,35 +4622,38 @@ export function installOnecGuards(ctx, {
               }
               const repeated = [];
               for (const f of important) {
-                const fp = `${f.rule}|${basename(String(f.path || targetPath)).toLowerCase()}|${String(f.symbol || '').toLowerCase()}`;
+                const fp = `${f.rule}|${basename(String(f.path || normalizedTargetPath)).toLowerCase()}|${String(f.symbol || '').toLowerCase()}`;
                 const nextCount = (sessCounts.get(fp) || 0) + 1;
                 sessCounts.set(fp, nextCount);
                 if (nextCount >= 2) repeated.push(`${f.rule}${f.symbol ? ` (${f.symbol})` : ''} ×${nextCount}`);
               }
               const top = important.slice(0, 6).map((f) => {
-                const sev = f.blocking ? 'ERROR' : 'WARN';
+                const sev = (f.blocking || isSyntaxFatalDiagnostic(f)) ? 'ERROR' : 'WARN';
                 const hint = f.hint && !String(f.message || '').includes(f.hint) ? ` — подсказка: ${f.hint}` : '';
                 const fix = f.fix ? ` [автофикс: ${f.fix.old} → ${f.fix.new}]` : '';
                 return `- строка ${f.line || 1} [${sev} ${f.rule}]: ${f.message}${hint}${fix}`;
               }).join('\n');
+              const outScopeNote = scopedFindings.outOfScopeCount > 0
+                ? `\n(+ ${scopedFindings.outOfScopeCount} диагностик вне изменённых методов)`
+                : '';
               const repeatWarn = repeated.length > 0
                 ? `\n⚠ ПОВТОР ОШИБКИ (${repeated.slice(0, 3).join(', ')}): НЕ правь вслепую — сначала проверь точное имя/сигнатуру через onec_lite (platform_search / platform_get_document) или прочитай исходный XML объекта/формы!`
                 : '';
               const metaNote = devLint?.indexState ? ` (индекс: ${devLint.indexState}, ${devLint.durationMs ?? 0} мс)` : '';
               extraContexts.push(
                 makeUserTextMessage(
-                  `[1C External Lint] В «${basename(targetPath)}» найдены проблемы (${blocking.length} блок., ${warnings.length} предупр.)${metaNote}:\n${top}${repeatWarn}`,
+                  `[1C External Lint] В «${basename(normalizedTargetPath)}» найдены проблемы (${blocking.length} блок., ${warnings.length} предупр.)${metaNote}:\n${top}${outScopeNote}${repeatWarn}`,
                   'plugin:open-1c-ai-kit:post-write-lint',
                 ),
               );
-              recordTurnActivity(sessionId, 'guard', `External Lint нашёл ${blocking.length} блок. / ${warnings.length} предупр. в ${basename(targetPath)}`);
+              recordTurnActivity(sessionId, 'guard', `External Lint нашёл ${blocking.length} блок. / ${warnings.length} предупр. в ${basename(normalizedTargetPath)}`);
             }
           } catch {
             // non-fatal soft diagnostic
           }
         }
       } else if (READ_TOOL_NAMES.has(lowerName) && targetPath) {
-        if (onecActive && guards.postCompactRestore) compactTracker.recordFile(sessionId, targetPath);
+        if (onecActive && guards.postCompactRestore) compactTracker.recordFile(sessionId, targetPath, { action: 'read' });
       }
 
       // Track skill invocation (P-03 & P-33)
@@ -3397,11 +4737,20 @@ export function installOnecGuards(ctx, {
       evictSession(sid);
       return;
     }
-    if (event?.type === 'compaction/end' && guards.postCompactRestore) {
-      const ws = resolveActualSessionWorkspace({ sessionId: sid });
-      if (checkOnecActive({ sessionId: sid, workspaceRoot: ws })) {
-        compactTracker.markCompacted(sid);
+    if (event?.type === 'compaction/end') {
+      const compactOk = !event?.error && event?.ok !== false;
+      if (compactOk) {
+        loopTracker.onCompacted(sid);
+        if (guards.postCompactRestore) {
+          const ws = resolveActualSessionWorkspace({ sessionId: sid });
+          if (checkOnecActive({ sessionId: sid, workspaceRoot: ws })) {
+            compactTracker.markCompacted(sid);
+          }
+        }
       }
+    }
+    if (event?.type === 'user/message' && event?.source === 'user') {
+      loopTracker.onNewUserTurn(sid);
     }
     if (event?.type === 'turn/end' && typeof onTurnEnd === 'function') {
       const act = turnActivityBySession.get(sid);
@@ -3466,6 +4815,33 @@ export function installOnecGuards(ctx, {
         }
       }
     } else if (currentOpts.purpose !== 'compaction' && currentOpts.purpose !== 'auto-review') {
+      let sessionDecision = null;
+      if (typeof resolveSessionContext === 'function') {
+        try {
+          sessionDecision = resolveSessionContext({
+            sessionId: sid,
+            agent: currentOpts.agent || null,
+            workspaceRoot: llmWsRoot,
+          });
+        } catch {
+          sessionDecision = null;
+        }
+      }
+
+      const systemParts = [];
+      if (typeof currentOpts.system === 'string' && currentOpts.system) {
+        systemParts.push(currentOpts.system);
+      }
+      if (Array.isArray(currentOpts.messages)) {
+        for (const m of currentOpts.messages) {
+          if (m?.role === 'system') {
+            const txt = extractMessageText(m);
+            if (txt) systemParts.push(txt);
+          }
+        }
+      }
+      const roleSyncReminder = buildSessionRoleSyncReminder(sessionDecision, systemParts.join('\n'));
+
       const injectedTexts = [];
       if (onecActive && guards.postCompactRestore) {
         const restored = compactTracker.consumeRestoreContext(sid);
@@ -3496,18 +4872,58 @@ export function installOnecGuards(ctx, {
           }
         }
       }
+
+      let nextMessages = Array.isArray(currentOpts.messages) ? currentOpts.messages : null;
+      let nextSystem = typeof currentOpts.system === 'string' ? currentOpts.system : null;
+      let mutatedMessages = false;
+      let mutatedSystem = false;
+
+      if (roleSyncReminder) {
+        if (nextMessages && nextMessages.length > 0) {
+          const alreadyInjected = nextMessages.some(
+            (m) => m?.source?.kind === 'plugin:open-1c-ai-kit:role-switch' && extractMessageText(m) === roleSyncReminder,
+          );
+          if (!alreadyInjected) {
+            let lastHumanUserIdx = -1;
+            for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
+              const m = nextMessages[i];
+              if (m?.role !== 'user') continue;
+              const srcKind = String(m?.source?.kind || '');
+              if (srcKind.startsWith('plugin:')) continue;
+              lastHumanUserIdx = i;
+              break;
+            }
+            const roleMsg = makeUserTextMessage(roleSyncReminder, 'plugin:open-1c-ai-kit:role-switch');
+            nextMessages = lastHumanUserIdx >= 0
+              ? [...nextMessages.slice(0, lastHumanUserIdx), roleMsg, ...nextMessages.slice(lastHumanUserIdx)]
+              : [...nextMessages, roleMsg];
+            mutatedMessages = true;
+          }
+        } else if (nextSystem !== null) {
+          nextSystem = `${nextSystem}\n\n${roleSyncReminder}`;
+          mutatedSystem = true;
+        }
+      }
+
       if (injectedTexts.length > 0) {
         const combinedBlock = injectedTexts.join('\n\n');
-        if (typeof currentOpts.system === 'string') {
-          patch = { system: `${currentOpts.system}\n\n${combinedBlock}` };
-        } else if (Array.isArray(currentOpts.messages)) {
-          patch = {
-            messages: [
-              ...currentOpts.messages,
-              makeUserTextMessage(combinedBlock, 'plugin:open-1c-ai-kit:dynamic-context'),
-            ],
-          };
+        if (nextSystem !== null) {
+          nextSystem = `${nextSystem}\n\n${combinedBlock}`;
+          mutatedSystem = true;
+        } else if (nextMessages) {
+          nextMessages = [
+            ...nextMessages,
+            makeUserTextMessage(combinedBlock, 'plugin:open-1c-ai-kit:dynamic-context'),
+          ];
+          mutatedMessages = true;
         }
+      }
+
+      if (mutatedMessages || mutatedSystem) {
+        patch = {
+          ...(mutatedMessages ? { messages: nextMessages } : {}),
+          ...(mutatedSystem ? { system: nextSystem } : {}),
+        };
       }
     }
 
@@ -3527,6 +4943,8 @@ export function installOnecGuards(ctx, {
     }
     try { llmScope.dispose(); } catch { /* ignore */ }
     bomSnapshots.clear();
+    preWriteSnapshots.clear();
+    lastChangeScopeBySessionFile.clear();
     turnActivityBySession.clear();
     lintRepeatBySession.clear();
   };
@@ -3565,6 +4983,7 @@ export function installOnecGuards(ctx, {
       compactTracker,
       streamRules,
       getBslAnalyzerPath: resolveBslPath,
+      getLastChangeScope,
     },
     dispose: disposeAll,
   };

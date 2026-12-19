@@ -152,7 +152,8 @@ function Invoke-PnpmNonTty {
     param(
         [Parameter(Mandatory = $true)][string]$PnpmExe,
         [Parameter(Mandatory = $true)][string[]]$Arguments,
-        [string]$WorkingDirectory = ""
+        [string]$WorkingDirectory = "",
+        [int]$TimeoutSec = 300
     )
     $null = Clear-BrokenPnpmDlxCache
     $inFile = [System.IO.Path]::GetTempFileName()
@@ -170,18 +171,33 @@ function Invoke-PnpmNonTty {
             RedirectStandardOutput = $outFile
             RedirectStandardError  = $errFile
             NoNewWindow            = $true
-            Wait                   = $true
             PassThru               = $true
         }
         if ($WorkingDirectory -and (Test-Path -LiteralPath $WorkingDirectory)) {
             $startParams["WorkingDirectory"] = $WorkingDirectory
         }
         $proc = Start-Process @startParams
-        $exitCode = if ($null -ne $proc) { [int]$proc.ExitCode } else { 1 }
+        $timedOut = $false
+        $waitMs = [Math]::Max(5, $TimeoutSec) * 1000
+        if ($null -ne $proc) {
+            if (-not $proc.WaitForExit($waitMs)) {
+                $timedOut = $true
+                try { & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null } catch {}
+                try { $proc.Kill() } catch {}
+                try { $proc.WaitForExit(5000) | Out-Null } catch {}
+            } else {
+                $proc.WaitForExit()
+            }
+        }
+        $exitCode = if ($timedOut) { 124 } elseif ($null -ne $proc) { [int]$proc.ExitCode } else { 1 }
         $stdoutTxt = if (Test-Path -LiteralPath $outFile) { Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue } else { "" }
         $stderrTxt = if (Test-Path -LiteralPath $errFile) { Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue } else { "" }
+        if ($timedOut) {
+            $stderrTxt = ($stderrTxt + "`n[timeout] pnpm exceeded ${TimeoutSec}s and process tree was terminated.").Trim()
+        }
         return [ordered]@{
             exitCode = $exitCode
+            timedOut = $timedOut
             stdout   = $stdoutTxt
             stderr   = $stderrTxt
         }
