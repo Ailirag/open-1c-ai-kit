@@ -2374,6 +2374,24 @@ export async function executeCrSandboxSync({
       ...syncBindings.filter((b) => b.kind === 'cfe'),
     ];
 
+    if (args.dryRun === true) {
+      return {
+        ok: true,
+        dryRun: true,
+        operation: op,
+        profile: resolvedProfile,
+        workspaceDir: absWorkspace,
+        baseBranch,
+        plannedBindings: orderedSyncBindings.map((b) => ({
+          id: b.id,
+          kind: b.kind,
+          extensionName: b.extensionName || '',
+          subdir: b.subdir || '',
+        })),
+        summary: `[DRY-RUN] Выгрузка из Хранилища (sync_workspace) не выполнялась: запланировано привязок=${orderedSyncBindings.length}, каталог=${absWorkspace}.`,
+      };
+    }
+
     if (!existsSync(absWorkspace)) {
       mkdirSync(absWorkspace, { recursive: true });
     }

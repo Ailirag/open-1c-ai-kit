@@ -208,26 +208,41 @@ export async function applyPartialChangesToStand({
   const fileHashes = manifest?.fileHashes && typeof manifest.fileHashes === 'object' && !Array.isArray(manifest.fileHashes)
     ? manifest.fileHashes
     : null;
+  const hashKeys = fileHashes ? Object.keys(fileHashes).sort() : [];
+  if (!fileHashes || hashKeys.length === 0) {
+    return {
+      ok: false,
+      code: 'MANIFEST_HASHES_MISSING',
+      standId: stand.id,
+      error: 'В manifest.json сборки отсутствует обязательная карта хешей fileHashes. Пересоберите пакет через onec_git_build(operation="build").',
+    };
+  }
+
   const missingSnapshotFiles = [];
   const mismatchedSnapshotFiles = [];
+  const verifiedPaths = new Set();
 
   const verifySnapshotFile = (relUnderDelta) => {
     const normRel = String(relUnderDelta || '').replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!normRel) return;
+    if (!normRel || verifiedPaths.has(normRel)) return;
+    verifiedPaths.add(normRel);
     const absPath = join(deltaRoot, normRel);
     if (!existsSync(absPath)) {
       missingSnapshotFiles.push(normRel);
       return;
     }
-    if (fileHashes) {
-      const expected = typeof fileHashes[normRel] === 'string' ? fileHashes[normRel].trim().toLowerCase() : '';
-      const actual = sha256FileSync(absPath);
-      if (!expected || actual !== expected) {
-        mismatchedSnapshotFiles.push({ file: normRel, expected: expected || 'missing-in-manifest', actual });
-      }
+    const expected = typeof fileHashes[normRel] === 'string' ? fileHashes[normRel].trim().toLowerCase() : '';
+    const actual = sha256FileSync(absPath);
+    if (!expected || actual !== expected) {
+      mismatchedSnapshotFiles.push({ file: normRel, expected: expected || 'missing-in-manifest', actual });
     }
   };
 
+  // 1. Manifest -> Disk: every file recorded in manifest.fileHashes (including all unchanged files of full extension snapshots) MUST exist and match SHA-256.
+  for (const relKey of hashKeys) {
+    verifySnapshotFile(relKey);
+  }
+  // 2. Scope -> Manifest/Disk: every changed mainConfig and extension file MUST exist and be covered by manifest.fileHashes.
   if (scopes.mainConfig && scopes.mainConfig.files.length > 0) {
     for (const f of scopes.mainConfig.files) {
       verifySnapshotFile(f);
@@ -237,11 +252,18 @@ export async function applyPartialChangesToStand({
     for (const f of ext.files || []) {
       verifySnapshotFile(f);
     }
-    if (fileHashes) {
-      for (const relInExt of collectFilesRecursive(ext.snapshotExtDir)) {
-        const relUnderDelta = relative(deltaRoot, join(ext.snapshotExtDir, relInExt)).replace(/\\/g, '/');
-        verifySnapshotFile(relUnderDelta);
-      }
+    // 3. Disk -> Manifest: reject any unexpected/injected file inside the extension snapshot directory.
+    for (const relInExt of collectFilesRecursive(ext.snapshotExtDir)) {
+      const relUnderDelta = relative(deltaRoot, join(ext.snapshotExtDir, relInExt)).replace(/\\/g, '/');
+      verifySnapshotFile(relUnderDelta);
+    }
+  }
+  // 4. Aggregate xmlDeltaSha256 check when present in manifest.
+  if (missingSnapshotFiles.length === 0 && mismatchedSnapshotFiles.length === 0 && typeof manifest?.xmlDeltaSha256 === 'string' && manifest.xmlDeltaSha256.trim()) {
+    const digestLines = hashKeys.map((k) => `${k}\0${String(fileHashes[k]).trim().toLowerCase()}\n`).join('');
+    const computedAgg = createHash('sha256').update(digestLines, 'utf8').digest('hex');
+    if (computedAgg !== manifest.xmlDeltaSha256.trim().toLowerCase()) {
+      mismatchedSnapshotFiles.push({ file: 'xml-delta (aggregate)', expected: manifest.xmlDeltaSha256.trim().toLowerCase(), actual: computedAgg });
     }
   }
   if (missingSnapshotFiles.length > 0) {

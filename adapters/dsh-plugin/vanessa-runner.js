@@ -316,10 +316,10 @@ export function buildVAParams({
 }
 
 export function parseVanessaStatus(text) {
-  const m = /-?\d+/.exec(String(text ?? '').replace(/^\uFEFF/, ''));
-  if (!m) return null;
-  const code = Number(m[0]);
-  return Number.isFinite(code) ? code : null;
+  const clean = String(text ?? '').replace(/^\uFEFF/, '').trim();
+  if (!/^-?\d+$/.test(clean)) return null;
+  const code = Number(clean);
+  return Number.isSafeInteger(code) ? code : null;
 }
 
 export function checkUnsafeActionProtection(conf, stand) {
@@ -419,7 +419,7 @@ export function filterTestClientProcesses(list, { sinceMs = 0, infobaseKey = '',
 
     const portM = /(?:^|\s)[-/]TPort(?:\s+|=)(\d+)(?=\s|$)/i.exec(cmd);
     if (hasWantedPort) {
-      if (portM && Number(portM[1]) !== wantedPort) return false;
+      if (!portM || Number(portM[1]) !== wantedPort) return false;
     }
 
     const procTarget = parseConnectionTarget(cmd);
@@ -770,12 +770,22 @@ export async function runVanessaTests({
 
       const connStr = buildInfobaseConnectionString(stand);
       const leftovers = new Map();
-      const portOwner = findPortOwner(port);
-      if (portOwner?.pid && isOnecClientImage(portOwner.image)) leftovers.set(portOwner.pid, `порт ${port}`);
-      for (const p of findTestClients({ sinceMs: runStartedAt, infobaseKey: infobaseProcessKey(connStr), connection: connStr, testClientPort: port })) {
+      const matchedClients = findTestClients({ sinceMs: runStartedAt, infobaseKey: infobaseProcessKey(connStr), connection: connStr, testClientPort: port });
+      for (const p of matchedClients) {
         if (!leftovers.has(p.pid)) {
           const portM = /(?:^|\s)[-/]TPort(?:\s+|=)(\d+)/i.exec(String(p.cmd || ''));
           leftovers.set(p.pid, portM ? `порт ${portM[1]}` : 'клиент тестирования');
+        }
+      }
+      const portOwner = findPortOwner(port);
+      if (portOwner?.pid && isOnecClientImage(portOwner.image) && !leftovers.has(portOwner.pid)) {
+        const ownerVerified = portOwner.cmd
+          ? filterTestClientProcesses([portOwner], { sinceMs: runStartedAt, connection: connStr, testClientPort: port }).length > 0
+          : false;
+        if (ownerVerified) {
+          leftovers.set(portOwner.pid, `порт ${port}`);
+        } else {
+          preWarnings.push(`Порт тестирования ${port} занят процессом ${portOwner.image} (PID ${portOwner.pid}), принадлежность к этому прогону не подтверждена — процесс не завершался принудительно.`);
         }
       }
       for (const [pid, where] of leftovers) {

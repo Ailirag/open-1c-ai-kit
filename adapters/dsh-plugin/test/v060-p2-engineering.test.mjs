@@ -403,7 +403,7 @@ test('v0.6.0 git-build-manager & partial-apply: real git repo, worktree, honest 
       buildRoot,
       buildStubCf: false,
       autoCheckRunner: async () => ({
-        checks: [{ name: 'bsl-analyzer', status: 'PASS', filesChecked: 1, durationMs: 12, details: 'OK' }],
+        checks: [{ name: 'bsl-analyzer', status: 'PASS', verified: true, filesChecked: 1, durationMs: 12, details: 'OK' }],
       }),
     });
     assert.equal(bPass.ok, true);

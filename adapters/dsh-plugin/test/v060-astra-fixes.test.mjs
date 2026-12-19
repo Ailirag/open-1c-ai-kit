@@ -15,7 +15,7 @@ import { authorizeStandWrite } from '../infobase-lock.js';
 import { createOnecOps } from '../onec-ext-ops.js';
 import { extractToolPayload, invokeHostOnecLiteTool } from '../onec-source-cache.js';
 import { applyPartialChangesToStand } from '../partial-apply-manager.js';
-import { filterTestClientProcesses, infobaseProcessKey, runVanessaTests } from '../vanessa-runner.js';
+import { filterTestClientProcesses, infobaseProcessKey, parseVanessaStatus, runVanessaTests } from '../vanessa-runner.js';
 import { runYaxunitTests } from '../yaxunit-runner.js';
 import { apply, classifyStandCrRoles, executeSyncAndApplyFlow, mapBslCheckToBuildCheck } from '../index.js';
 
@@ -316,6 +316,19 @@ test('Astra fix P1-05: classifyStandCrRoles detects Base A/B and blocks loadTest
     assert.deepEqual(classifyStandCrRoles(standB, crState), { isBaseA: false, isBaseB: true });
     assert.deepEqual(classifyStandCrRoles(standSlotB, crState), { isBaseA: false, isBaseB: true });
 
+    // Explicit server profile with stale devBasePath MUST NOT classify an unrelated roleless file stand as Base B!
+    const staleServerProfile = {
+      profiles: [{
+        id: 'srv_prof',
+        devBaseKind: 'server',
+        devBaseServer: 'srv-dev',
+        devBaseRef: 'dev_db',
+        devBasePath: join(dir, 'stale-unrelated-file'),
+      }],
+    };
+    const unrelatedFileStand = { id: 'roleless_file', kind: 'file', filePath: join(dir, 'stale-unrelated-file') };
+    assert.deepEqual(classifyStandCrRoles(unrelatedFileStand, staleServerProfile), { isBaseA: false, isBaseB: false });
+
     let spawns = 0;
     const spawnFn = createFakeSpawn(() => { spawns += 1; return { code: 0 }; });
 
@@ -374,9 +387,16 @@ test('Astra fix P1-07 & P1-08: filterTestClientProcesses exact target matching a
     { pid: 103, created: now, cmd: '"1cv8c.exe" /TESTCLIENT -TPort 1538 /S first\\Dev2' },
     { pid: 104, created: now, cmd: '"1cv8c.exe" /TESTCLIENT -TPort 1539 /S first\\Dev' },
     { pid: 105, created: now, cmd: '"1cv8c.exe" /TESTCLIENT -TPort 1538 /S first\\Dev' },
+    { pid: 106, created: now, cmd: '"1cv8c.exe" /TESTCLIENT /S first\\Dev' },
   ];
   const matched = filterTestClientProcesses(procs, { sinceMs: now, connection: conn, testClientPort: 1538 });
-  assert.deepEqual(matched.map((p) => p.pid), [105]);
+  assert.deepEqual(matched.map((p) => p.pid), [105], 'missing -TPort must NOT match when testClientPort is explicitly requested');
+
+  // Strict status parsing & EvidenceLedger verification
+  assert.equal(parseVanessaStatus('0'), 0);
+  assert.equal(parseVanessaStatus('0 incomplete'), null, 'malformed trailing text must NOT parse as 0');
+  assert.equal(evaluateToolEvidence('onec_run_vanessa', {}, { ok: true, testsPassed: true, total: 1, passed: 1 }).ok, false, 'missing vanessaStatus must fail evidence');
+  assert.equal(evaluateToolEvidence('onec_run_vanessa', {}, { ok: true, testsPassed: true, total: 1, passed: 1, vanessaStatus: 0 }).ok, true);
 
   // P1-08: Non-zero process exit OR missing status.txt must NOT produce testsPassed:true
   const dir = makeTmpDir('open1c-p108-');
@@ -527,6 +547,44 @@ test('Astra fix P1-10 & P1-11: git diff failure, per-file SHA-256 snapshot tampe
     assert.equal(tampered.code, 'SNAPSHOT_HASH_MISMATCH');
     assert.equal(spawnCount, 0);
 
+    // Missing manifest.fileHashes must fail closed (MANIFEST_HASHES_MISSING)
+    const noHashes = await applyPartialChangesToStand({
+      repoDir,
+      expectedRepoDir: repoDir,
+      buildDir: built.buildDir,
+      manifest: { ...built.manifest, fileHashes: undefined },
+      stand,
+      exePath: '1cv8.exe',
+      spawnFn: createFakeSpawn(() => { spawnCount += 1; return { code: 0 }; }),
+    });
+    assert.equal(noHashes.ok, false);
+    assert.equal(noHashes.code, 'MANIFEST_HASHES_MISSING');
+
+    // Deleting an unchanged file inside a full extension snapshot must fail with SNAPSHOT_FILE_MISSING!
+    mkdirSync(join(repoDir, 'extensions', 'ExtA', 'CommonModules', 'Unchanged', 'Ext'), { recursive: true });
+    mkdirSync(join(repoDir, 'extensions', 'ExtA', 'CommonModules', 'Changed', 'Ext'), { recursive: true });
+    writeFileSync(join(repoDir, 'extensions', 'ExtA', 'Configuration.xml'), '<MetaDataObject><Configuration><Properties><Name>ExtA</Name></Properties></Configuration></MetaDataObject>', 'utf8');
+    writeFileSync(join(repoDir, 'extensions', 'ExtA', 'CommonModules', 'Unchanged', 'Ext', 'Module.bsl'), 'Процедура Старая() КонецПроцедуры\n', 'utf8');
+    writeFileSync(join(repoDir, 'extensions', 'ExtA', 'CommonModules', 'Changed', 'Ext', 'Module.bsl'), 'Процедура Новая1() КонецПроцедуры\n', 'utf8');
+    git(['add', 'extensions']);
+    git(['commit', '-m', 'add ext']);
+    writeFileSync(join(repoDir, 'extensions', 'ExtA', 'CommonModules', 'Changed', 'Ext', 'Module.bsl'), 'Процедура Новая2() КонецПроцедуры\n', 'utf8');
+    const extBuilt = await packageGitBuildArtifact({ taskId: 'T-EXTHASH', repoDir, buildRoot, buildStubCf: false, skipAutoChecks: true });
+    assert.equal(extBuilt.ok, true);
+    const unchangedInSnap = join(extBuilt.buildDir, 'artifact', 'xml-delta', 'extensions', 'ExtA', 'CommonModules', 'Unchanged', 'Ext', 'Module.bsl');
+    rmSync(unchangedInSnap, { force: true });
+    const extMissing = await applyPartialChangesToStand({
+      repoDir,
+      expectedRepoDir: repoDir,
+      buildDir: extBuilt.buildDir,
+      manifest: extBuilt.manifest,
+      stand,
+      exePath: '1cv8.exe',
+      spawnFn: createFakeSpawn(() => { spawnCount += 1; return { code: 0 }; }),
+    });
+    assert.equal(extMissing.ok, false);
+    assert.equal(extMissing.code, 'SNAPSHOT_FILE_MISSING');
+
     // Deleting snapshot file triggers SNAPSHOT_FILE_MISSING before spawning 1cv8
     rmSync(snapFile, { force: true });
     const missing = await applyPartialChangesToStand({
@@ -547,9 +605,9 @@ test('Astra fix P1-10 & P1-11: git diff failure, per-file SHA-256 snapshot tampe
 });
 
 // ============================================================================
-// P1-09: Degraded BSL fallback is recorded as UNVERIFIED (never PASS)
+// P1-09: Degraded or missing-verified BSL fallback is recorded as UNVERIFIED (never PASS)
 // ============================================================================
-test('Astra fix P1-09: degraded BSL fallback maps to UNVERIFIED and keeps git-build verified=false', async () => {
+test('Astra fix P1-09: degraded or missing-verified BSL fallback maps to UNVERIFIED and keeps git-build verified=false', async () => {
   const degraded = mapBslCheckToBuildCheck({
     ok: true,
     verified: false,
@@ -560,6 +618,15 @@ test('Astra fix P1-09: degraded BSL fallback maps to UNVERIFIED and keeps git-bu
     errors: [],
   }, 45);
   assert.equal(degraded.status, 'UNVERIFIED');
+
+  const missingVerified = mapBslCheckToBuildCheck({
+    ok: true,
+    filesChecked: 3,
+    errorsCount: 0,
+    warningsCount: 0,
+    errors: [],
+  }, 45);
+  assert.equal(missingVerified.status, 'UNVERIFIED', 'missing verified flag must NOT map to PASS');
 
   const verifiedPass = mapBslCheckToBuildCheck({
     ok: true,
@@ -596,15 +663,27 @@ test('Astra fix P1-09: degraded BSL fallback maps to UNVERIFIED and keeps git-bu
     assert.equal(res.ok, true);
     assert.equal(res.bslStatus, 'UNVERIFIED');
     assert.equal(res.verified, false);
+
+    // Raw PASS without verified:true inside autoCheckRunner must also be downgraded to UNVERIFIED
+    const resNoVer = await packageGitBuildArtifact({
+      taskId: 'T-P109',
+      repoDir,
+      buildRoot,
+      buildStubCf: false,
+      autoCheckRunner: async () => ({ checks: [{ name: 'bsl-analyzer', status: 'PASS', filesChecked: 3 }], skippedChecks: [] }),
+    });
+    assert.equal(resNoVer.ok, true);
+    assert.equal(resNoVer.bslStatus, 'UNVERIFIED');
+    assert.equal(resNoVer.verified, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
 // ============================================================================
-// P1-03: sync_and_apply propagates initialFullDump -> fullImport and distinguishes skipped apply_dev
+// P1-03 + dryRun: sync_and_apply propagates initialFullDump, surfaces skipped & dryRun (baseBUpdated=false)
 // ============================================================================
-test('Astra fix P1-03: executeSyncAndApplyFlow propagates initialFullDump and surfaces applyRes.skipped', async () => {
+test('Astra fix P1-03 + dryRun: executeSyncAndApplyFlow propagates initialFullDump, surfaces skipped & dryRun without claiming baseBUpdated', async () => {
   const calls1 = [];
   const resFull = await executeSyncAndApplyFlow(async (stepArgs) => {
     calls1.push(stepArgs);
@@ -626,5 +705,14 @@ test('Astra fix P1-03: executeSyncAndApplyFlow propagates initialFullDump and su
   assert.equal(resSkip.skipped, true);
   assert.equal(resSkip.baseBUpdated, false);
   assert.match(resSkip.summary, /пропущен/i);
+
+  const resDry = await executeSyncAndApplyFlow(async (stepArgs) => {
+    if (stepArgs.operation === 'sync_workspace') return { ok: true, dryRun: true };
+    return { ok: true, dryRun: true };
+  }, { profileId: 'p1', dryRun: true });
+  assert.equal(resDry.ok, true);
+  assert.equal(resDry.dryRun, true);
+  assert.equal(resDry.baseBUpdated, false);
+  assert.match(resDry.summary, /\[DRY-RUN\]/);
 });
 

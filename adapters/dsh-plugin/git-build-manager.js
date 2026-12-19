@@ -1138,7 +1138,9 @@ export async function packageGitBuildArtifact({
       const hasFilesCheckedProp = c.filesChecked !== undefined;
       const validPositiveFilesChecked = Number.isInteger(c.filesChecked) && c.filesChecked > 0;
       const filesChecked = Number.isInteger(c.filesChecked) ? c.filesChecked : undefined;
-      if (changedBslFiles.length > 0 && /bsl[-_]?analyzer/i.test(name) && status === 'PASS' && hasFilesCheckedProp && !validPositiveFilesChecked) {
+      const isBslCheck = /bsl[-_]?analyzer/i.test(name);
+      const checkVerified = c.verified === true && c.degraded !== true && c.bslCheckDegraded !== true;
+      if (isBslCheck && status === 'PASS' && (!checkVerified || (changedBslFiles.length > 0 && hasFilesCheckedProp && !validPositiveFilesChecked))) {
         status = 'UNVERIFIED';
       }
       const details = redactFn(safeStr(c.details));
@@ -1147,6 +1149,7 @@ export async function packageGitBuildArtifact({
       normalizedChecks.push({
         name,
         status,
+        ...(isBslCheck ? { verified: checkVerified && status === 'PASS' } : {}),
         ...(filesChecked !== undefined ? { filesChecked } : {}),
         durationMs: typeof c.durationMs === 'number' && Number.isFinite(c.durationMs) ? c.durationMs : 0,
         logFile: relative(buildDir, logFile).replace(/\\/g, '/'),
@@ -1166,7 +1169,7 @@ export async function packageGitBuildArtifact({
         bslStatus = 'FAILED';
       } else if (
         !skipAutoChecks
-        && bslChecksWithSource.some(({ c, src }) => src === 'auto' && c.status === 'PASS' && Number.isInteger(c.filesChecked) && c.filesChecked > 0)
+        && bslChecksWithSource.some(({ c, src }) => src === 'auto' && c.status === 'PASS' && c.verified === true && Number.isInteger(c.filesChecked) && c.filesChecked > 0)
       ) {
         bslStatus = 'PASS';
       } else {

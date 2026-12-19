@@ -236,8 +236,9 @@ export function evaluateToolEvidence(toolName, args, result, { sessionCwd = '', 
       ? safeNum(rawPassed, 0)
       : (val.testsPassed === true ? Math.max(0, testsTotal - testsSkippedCount) : 0);
     const allSkipped = testsTotal > 0 && testsPassedCount === 0 && testsSkippedCount >= testsTotal;
-    const statusFailed = val.vanessaStatus !== undefined && val.vanessaStatus !== null && Number(val.vanessaStatus) !== 0;
-    const testsPassed = ok && val.testsPassed === true && !statusFailed && testsPassedCount > 0 && !allSkipped;
+    const vanessaStatusValid = name !== 'onec_run_vanessa'
+      || (typeof val.vanessaStatus === 'number' && Number.isInteger(val.vanessaStatus) && val.vanessaStatus === 0);
+    const testsPassed = ok && val.testsPassed === true && vanessaStatusValid && testsPassedCount > 0 && !allSkipped;
     const explicitFiles = Array.isArray(val.checkedFiles)
       ? val.checkedFiles.map(resolveCandidate).filter(Boolean)
       : (Array.isArray(val.coveredFiles) ? val.coveredFiles.map(resolveCandidate).filter(Boolean) : []);

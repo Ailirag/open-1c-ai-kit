@@ -294,8 +294,9 @@ export function isProdTestTarget(stand) {
  */
 export function canAgentInstallYaxunit(stand, isBaseB = false, isBaseA = false) {
   if (!stand || isProdTestTarget(stand) || isBaseA === true) return false;
-  if (isBaseB === true) return true;
   const role = String(stand.explicitRole ?? stand.role ?? '').trim().toLowerCase();
+  if (role && role !== 'dev' && role !== 'test') return false;
+  if (isBaseB === true) return true;
   return role === 'dev' || role === 'test';
 }
 

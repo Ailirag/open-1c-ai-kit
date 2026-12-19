@@ -165,7 +165,23 @@ export async function executeSyncAndApplyFlow(runSandboxOp, args = {}, onProgres
   const applyFullImport = Boolean(args.fullImport || syncRes.initialFullDump);
   onProgress?.({ stage: 'apply_dev', stageLabel: 'Шаг 2/2: Заливка в Базу Б (apply_dev)' });
   const applyRes = await runSandboxOp({ ...args, operation: 'apply_dev', fullImport: applyFullImport });
+  const isDryRun = Boolean(args.dryRun === true || syncRes?.dryRun === true || applyRes?.dryRun === true);
   const applySkipped = Boolean(applyRes?.skipped);
+  if (isDryRun) {
+    return {
+      ok: Boolean(applyRes?.ok),
+      dryRun: true,
+      operation: 'sync_and_apply',
+      fullImport: applyFullImport,
+      baseBUpdated: false,
+      syncResult: syncRes,
+      applyResult: applyRes,
+      summary: applyRes?.ok
+        ? `[DRY-RUN] sync_workspace + apply_dev не выполняли запись в диск или Базу Б. ${applyRes.summary || ''}`.trim()
+        : (applyRes?.error || 'Ошибка на этапе apply_dev (dryRun)'),
+      ...(applyRes?.ok ? {} : { error: applyRes?.error || 'Ошибка на этапе apply_dev (dryRun)' }),
+    };
+  }
   return {
     ok: Boolean(applyRes?.ok),
     operation: 'sync_and_apply',
@@ -183,25 +199,27 @@ export async function executeSyncAndApplyFlow(runSandboxOp, args = {}, onProgres
 }
 
 export function mapBslCheckToBuildCheck(bslRes = {}, durationMs = 0) {
-  const bslUnverified = Boolean(
-    bslRes?.skipped
-    || bslRes?.blocked
-    || bslRes?.bslCheckDegraded
-    || bslRes?.degraded
-    || bslRes?.verified === false,
+  const errorsCount = Number(bslRes?.errorsCount || 0);
+  const failed = errorsCount > 0 || bslRes?.ok === false;
+  const explicitlyVerified = Boolean(
+    bslRes?.verified === true
+    && !bslRes?.skipped
+    && !bslRes?.blocked
+    && !bslRes?.bslCheckDegraded
+    && !bslRes?.degraded,
   );
+  const status = failed ? 'FAIL' : (explicitlyVerified ? 'PASS' : 'UNVERIFIED');
   return {
     name: 'bsl-analyzer',
-    status: bslUnverified
-      ? 'UNVERIFIED'
-      : (Number(bslRes?.errorsCount || 0) === 0 && bslRes?.ok !== false ? 'PASS' : 'FAIL'),
+    status,
+    verified: explicitlyVerified && !failed,
     filesChecked: typeof bslRes?.filesChecked === 'number' ? bslRes.filesChecked : 0,
     durationMs,
     details: JSON.stringify({
       ok: bslRes?.ok,
-      verified: bslRes?.verified,
+      verified: bslRes?.verified === true,
       bslCheckDegraded: Boolean(bslRes?.bslCheckDegraded),
-      errorsCount: bslRes?.errorsCount,
+      errorsCount,
       warningsCount: bslRes?.warningsCount,
       errors: (bslRes?.errors || []).slice(0, 30),
     }, null, 2),
@@ -220,23 +238,50 @@ export function classifyStandCrRoles(stand, crState = null, standsRegistry = nul
     if (!clean || !standsMap[clean]) return '';
     return getPhysicalInfobaseKey({ id: clean, ...standsMap[clean] });
   };
-  const matchesKey = (candidateObj, candidateStandId = '') => {
-    if (candidateStandId && targetStandId && String(candidateStandId).trim().toLowerCase() === targetStandId) {
-      return true;
+  const matchesStandRef = (candidateStandId = '') => {
+    const clean = String(candidateStandId || '').trim();
+    if (!clean) return false;
+    if (targetStandId && clean.toLowerCase() === targetStandId) return true;
+    const kById = keyOfStandId(clean);
+    return Boolean(kById && kById !== 'unknown' && kById === targetKey);
+  };
+  const matchesPhysicalObj = (candidateObj) => {
+    if (!candidateObj) return false;
+    const hasTargetFields = Boolean(
+      candidateObj.filePath || candidateObj.file_path
+      || (candidateObj.server && candidateObj.ref)
+      || (candidateObj.dbServer && candidateObj.dbName),
+    );
+    return hasTargetFields && getPhysicalInfobaseKey(candidateObj) === targetKey;
+  };
+  const buildStrictBaseBDescriptor = (src) => {
+    if (!src || typeof src !== 'object') return null;
+    const explicitKind = String(src.devBaseKind || '').trim().toLowerCase();
+    if (explicitKind === 'server') {
+      return {
+        kind: 'server',
+        server: src.devBaseServer || '',
+        ref: src.devBaseRef || '',
+        dbServer: src.devBaseDbServer || '',
+        dbName: src.devBaseDbName || '',
+      };
     }
-    if (candidateStandId) {
-      const kById = keyOfStandId(candidateStandId);
-      if (kById && kById !== 'unknown' && kById === targetKey) return true;
+    if (explicitKind === 'file') {
+      return {
+        kind: 'file',
+        filePath: src.devBasePath || '',
+      };
     }
-    if (candidateObj) {
-      const hasTargetFields = Boolean(
-        candidateObj.filePath || candidateObj.file_path
-        || (candidateObj.server && candidateObj.ref)
-        || (candidateObj.dbServer && candidateObj.dbName),
-      );
-      if (hasTargetFields && getPhysicalInfobaseKey(candidateObj) === targetKey) return true;
+    if (src.devBaseServer && src.devBaseRef) {
+      return { kind: 'server', server: src.devBaseServer, ref: src.devBaseRef };
     }
-    return false;
+    if (src.devBaseDbServer && src.devBaseDbName) {
+      return { kind: 'server', dbServer: src.devBaseDbServer, dbName: src.devBaseDbName };
+    }
+    if (src.devBasePath) {
+      return { kind: 'file', filePath: src.devBasePath };
+    }
+    return null;
   };
 
   let isBaseA = false;
@@ -244,37 +289,26 @@ export function classifyStandCrRoles(stand, crState = null, standsRegistry = nul
   const profiles = Array.isArray(crState?.profiles) ? crState.profiles : [];
   for (const p of profiles) {
     if (!p || typeof p !== 'object') continue;
-    const baseAObj = {
-      kind: p.ibFilePath ? 'file' : (p.ibServer && p.ibRef ? 'server' : ''),
-      filePath: p.ibFilePath || '',
-      server: p.ibServer || '',
-      ref: p.ibRef || '',
-      dbServer: p.ibDbServer || '',
-      dbName: p.ibDbName || '',
-    };
-    if (matchesKey(baseAObj, p.standId || '')) isBaseA = true;
+    // Base A (deny-conservative): match linked standId OR configured Base A file/server/dbms target
+    if (matchesStandRef(p.standId)) isBaseA = true;
+    if (p.ibFilePath && matchesPhysicalObj({ kind: 'file', filePath: p.ibFilePath })) isBaseA = true;
+    if (p.ibServer && p.ibRef && matchesPhysicalObj({ kind: 'server', server: p.ibServer, ref: p.ibRef })) isBaseA = true;
+    if (p.ibDbServer && p.ibDbName && matchesPhysicalObj({ kind: 'server', dbServer: p.ibDbServer, dbName: p.ibDbName })) isBaseA = true;
 
-    const baseBObj = {
-      kind: p.devBasePath ? 'file' : (p.devBaseServer && p.devBaseRef ? 'server' : (p.devBaseKind || '')),
-      filePath: p.devBasePath || '',
-      server: p.devBaseServer || '',
-      ref: p.devBaseRef || '',
-      dbServer: p.devBaseDbServer || '',
-      dbName: p.devBaseDbName || '',
-    };
-    if (matchesKey(baseBObj, p.devBaseStandId || '')) isBaseB = true;
+    // Base B (write-authorizing -> strict!): linked devBaseStandId takes precedence; explicit devBaseKind ignores stale other-kind fields
+    if (String(p.devBaseStandId || '').trim()) {
+      if (matchesStandRef(p.devBaseStandId)) isBaseB = true;
+    } else if (matchesPhysicalObj(buildStrictBaseBDescriptor(p))) {
+      isBaseB = true;
+    }
 
     for (const s of Array.isArray(p.slots) ? p.slots : []) {
       if (!s || typeof s !== 'object') continue;
-      const slotBObj = {
-        kind: s.devBasePath ? 'file' : (s.devBaseServer && s.devBaseRef ? 'server' : (s.devBaseKind || '')),
-        filePath: s.devBasePath || '',
-        server: s.devBaseServer || '',
-        ref: s.devBaseRef || '',
-        dbServer: s.devBaseDbServer || '',
-        dbName: s.devBaseDbName || '',
-      };
-      if (matchesKey(slotBObj, s.devBaseStandId || '')) isBaseB = true;
+      if (String(s.devBaseStandId || '').trim()) {
+        if (matchesStandRef(s.devBaseStandId)) isBaseB = true;
+      } else if (matchesPhysicalObj(buildStrictBaseBDescriptor(s))) {
+        isBaseB = true;
+      }
     }
   }
   return { isBaseA, isBaseB: isBaseA ? false : isBaseB };
