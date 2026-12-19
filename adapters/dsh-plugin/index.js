@@ -82,10 +82,12 @@ import {
   resolveDeliveryContext,
   scanLocalGitRepos,
 } from './git-build-manager.js';
+import { getPhysicalInfobaseKey } from './infobase-lock.js';
 import {
   CODE_LINKS_PROMPT,
   CODE_LINKS_SECTION_NAME,
   CODE_LINKS_SECTION_ORDER,
+  invokeHostOnecLiteTool,
   snapshotOnecSource,
 } from './onec-source-cache.js';
 import { applyPartialChangesToStand } from './partial-apply-manager.js';
@@ -142,6 +144,141 @@ export const ENGINEERING_CYCLE_POLICY = [
   '- **Реализация:** вноси минимальный обратимый diff без попутного рефакторинга; сначала воспроизводи дефект/контракт тестом (`onec_run_tests` / `onec_run_vanessa`).',
   '- **Доказательная сдача:** не заявляй «готово» без свежего вывода `onec_check_bsl` (полный файл), `onec_check_xml_integrity`, `onec_git_build` / автотестов и акта `/receipt` после последней правки.',
 ].join('\n');
+
+export async function executeSyncAndApplyFlow(runSandboxOp, args = {}, onProgress = null) {
+  onProgress?.({ stage: 'sync_workspace', stageLabel: 'Шаг 1/2: Выгрузка из Хранилища (sync_workspace)' });
+  const syncRes = await runSandboxOp({ ...args, operation: 'sync_workspace' });
+  if (!syncRes?.ok || syncRes?.inProgress) {
+    if (syncRes?.inProgress) {
+      return {
+        ...syncRes,
+        ok: true,
+        inProgress: true,
+        applyDevPending: true,
+        operation: 'sync_and_apply',
+        syncResult: syncRes,
+        summary: `${syncRes.summary || 'Выгрузка sync_workspace продолжается в фоне.'} Шаг apply_dev ещё НЕ выполнен — дождитесь завершения выгрузки (job_status), затем вызовите apply_dev.`,
+      };
+    }
+    return { ...syncRes, operation: 'sync_and_apply', syncResult: syncRes };
+  }
+  const applyFullImport = Boolean(args.fullImport || syncRes.initialFullDump);
+  onProgress?.({ stage: 'apply_dev', stageLabel: 'Шаг 2/2: Заливка в Базу Б (apply_dev)' });
+  const applyRes = await runSandboxOp({ ...args, operation: 'apply_dev', fullImport: applyFullImport });
+  const applySkipped = Boolean(applyRes?.skipped);
+  return {
+    ok: Boolean(applyRes?.ok),
+    operation: 'sync_and_apply',
+    fullImport: applyFullImport,
+    ...(applySkipped ? { skipped: true, baseBUpdated: false } : { baseBUpdated: Boolean(applyRes?.ok) }),
+    syncResult: syncRes,
+    applyResult: applyRes,
+    summary: applyRes?.ok
+      ? (applySkipped
+        ? `sync_workspace завершён; apply_dev пропущен (изменений для Базы Б нет). ${applyRes.summary || ''}`.trim()
+        : `sync_workspace + apply_dev завершены успешно. ${applyRes.summary || ''}`.trim())
+      : (applyRes?.error || 'Ошибка на этапе apply_dev'),
+    ...(applyRes?.ok ? {} : { error: applyRes?.error || 'Ошибка на этапе apply_dev' }),
+  };
+}
+
+export function mapBslCheckToBuildCheck(bslRes = {}, durationMs = 0) {
+  const bslUnverified = Boolean(
+    bslRes?.skipped
+    || bslRes?.blocked
+    || bslRes?.bslCheckDegraded
+    || bslRes?.degraded
+    || bslRes?.verified === false,
+  );
+  return {
+    name: 'bsl-analyzer',
+    status: bslUnverified
+      ? 'UNVERIFIED'
+      : (Number(bslRes?.errorsCount || 0) === 0 && bslRes?.ok !== false ? 'PASS' : 'FAIL'),
+    filesChecked: typeof bslRes?.filesChecked === 'number' ? bslRes.filesChecked : 0,
+    durationMs,
+    details: JSON.stringify({
+      ok: bslRes?.ok,
+      verified: bslRes?.verified,
+      bslCheckDegraded: Boolean(bslRes?.bslCheckDegraded),
+      errorsCount: bslRes?.errorsCount,
+      warningsCount: bslRes?.warningsCount,
+      errors: (bslRes?.errors || []).slice(0, 30),
+    }, null, 2),
+  };
+}
+
+export function classifyStandCrRoles(stand, crState = null, standsRegistry = null) {
+  if (!stand || typeof stand !== 'object') return { isBaseA: false, isBaseB: false };
+  const targetKey = getPhysicalInfobaseKey(stand);
+  const targetStandId = String(stand.id || '').trim().toLowerCase();
+  const standsMap = standsRegistry?.stands && typeof standsRegistry.stands === 'object'
+    ? standsRegistry.stands
+    : {};
+  const keyOfStandId = (sid) => {
+    const clean = String(sid || '').trim();
+    if (!clean || !standsMap[clean]) return '';
+    return getPhysicalInfobaseKey({ id: clean, ...standsMap[clean] });
+  };
+  const matchesKey = (candidateObj, candidateStandId = '') => {
+    if (candidateStandId && targetStandId && String(candidateStandId).trim().toLowerCase() === targetStandId) {
+      return true;
+    }
+    if (candidateStandId) {
+      const kById = keyOfStandId(candidateStandId);
+      if (kById && kById !== 'unknown' && kById === targetKey) return true;
+    }
+    if (candidateObj) {
+      const hasTargetFields = Boolean(
+        candidateObj.filePath || candidateObj.file_path
+        || (candidateObj.server && candidateObj.ref)
+        || (candidateObj.dbServer && candidateObj.dbName),
+      );
+      if (hasTargetFields && getPhysicalInfobaseKey(candidateObj) === targetKey) return true;
+    }
+    return false;
+  };
+
+  let isBaseA = false;
+  let isBaseB = false;
+  const profiles = Array.isArray(crState?.profiles) ? crState.profiles : [];
+  for (const p of profiles) {
+    if (!p || typeof p !== 'object') continue;
+    const baseAObj = {
+      kind: p.ibFilePath ? 'file' : (p.ibServer && p.ibRef ? 'server' : ''),
+      filePath: p.ibFilePath || '',
+      server: p.ibServer || '',
+      ref: p.ibRef || '',
+      dbServer: p.ibDbServer || '',
+      dbName: p.ibDbName || '',
+    };
+    if (matchesKey(baseAObj, p.standId || '')) isBaseA = true;
+
+    const baseBObj = {
+      kind: p.devBasePath ? 'file' : (p.devBaseServer && p.devBaseRef ? 'server' : (p.devBaseKind || '')),
+      filePath: p.devBasePath || '',
+      server: p.devBaseServer || '',
+      ref: p.devBaseRef || '',
+      dbServer: p.devBaseDbServer || '',
+      dbName: p.devBaseDbName || '',
+    };
+    if (matchesKey(baseBObj, p.devBaseStandId || '')) isBaseB = true;
+
+    for (const s of Array.isArray(p.slots) ? p.slots : []) {
+      if (!s || typeof s !== 'object') continue;
+      const slotBObj = {
+        kind: s.devBasePath ? 'file' : (s.devBaseServer && s.devBaseRef ? 'server' : (s.devBaseKind || '')),
+        filePath: s.devBasePath || '',
+        server: s.devBaseServer || '',
+        ref: s.devBaseRef || '',
+        dbServer: s.devBaseDbServer || '',
+        dbName: s.devBaseDbName || '',
+      };
+      if (matchesKey(slotBObj, s.devBaseStandId || '')) isBaseB = true;
+    }
+  }
+  return { isBaseA, isBaseB: isBaseA ? false : isBaseB };
+}
 
 export const ONEC_TOOLS_MAP_BLOCK = [
   '## Карта инструментов 1С (open-1c-ai-kit)',
@@ -1093,18 +1230,29 @@ export function createKitManagerHandlers(options = {}) {
     const id = String(jobId || '').trim();
     const job = crBgJobs.get(id);
     if (!job) {
-      return { ok: false, error: `Фоновая задача CR «${id}» не найдена.` };
+      return { ok: false, code: 'JOB_NOT_FOUND', error: `Фоновая задача CR «${id}» не найдена.` };
+    }
+    if (!job.inProgress) {
+      return {
+        ok: false,
+        code: 'JOB_ALREADY_FINISHED',
+        error: `Фоновая задача CR «${id}» уже завершена (статус: ${job.status}).`,
+        jobId: id,
+        job: serializeBgJob(job),
+      };
     }
     stopDetachedJobPoller(job);
     try { job.abortController?.abort(); } catch { /* ignore */ }
     for (const pid of [...(job.childPids || [])]) {
       killProcessTree(pid);
     }
-    if (job.workspaceDir) {
+    if (job.workspaceDir && job.detachedJobId) {
       try {
         const active = findActiveJobForWorkspace(job.workspaceDir);
-        if (active?.record?.platformPid) killTrackedProcess(active.record.platformPid, /1cv8|ibcmd|powershell/i);
-        if (active?.record?.wrapperPid) killTrackedProcess(active.record.wrapperPid, /1cv8|ibcmd|powershell/i);
+        if (active?.record?.jobId && String(active.record.jobId) === String(job.detachedJobId)) {
+          if (active.record.platformPid) killTrackedProcess(active.record.platformPid, /1cv8|ibcmd|powershell/i);
+          if (active.record.wrapperPid) killTrackedProcess(active.record.wrapperPid, /1cv8|ibcmd|powershell/i);
+        }
       } catch { /* ignore */ }
     }
     if (job.detachedJobId) {
@@ -1157,6 +1305,7 @@ export function createKitManagerHandlers(options = {}) {
     args = {},
     sessionId = '',
     toolCallId = '',
+    rootCallId = '',
     sessionCwd = '',
     signal = null,
     isRepoOp = false,
@@ -1176,6 +1325,9 @@ export function createKitManagerHandlers(options = {}) {
       const targetId = String(args.jobId || '').trim();
       if (targetId && crBgJobs.has(targetId)) {
         return cancelCrBgJob(targetId);
+      }
+      if (targetId && targetId.startsWith('crbg-')) {
+        return { ok: false, code: 'JOB_NOT_FOUND', error: `Фоновая задача CR «${targetId}» не найдена.` };
       }
       return executeCrSandboxSync({
         args,
@@ -1311,50 +1463,19 @@ export function createKitManagerHandlers(options = {}) {
       }
 
       if (rawOp === 'sync_and_apply') {
-        onProgress({ stage: 'sync_workspace', stageLabel: 'Шаг 1/2: Выгрузка из Хранилища (sync_workspace)' });
-        const syncRes = await executeCrSandboxSync({
-          args: { ...args, operation: 'sync_workspace' },
-          state: crState,
-          detectedPlatforms: platforms,
-          sessionCwd,
+        return executeSyncAndApplyFlow(
+          (stepArgs) => executeCrSandboxSync({
+            args: stepArgs,
+            state: crState,
+            detectedPlatforms: platforms,
+            sessionCwd,
+            onProgress,
+            signal: runSignal,
+            onSpawnPid,
+          }),
+          args,
           onProgress,
-          signal: runSignal,
-          onSpawnPid,
-        });
-        if (!syncRes?.ok || syncRes?.inProgress) {
-          if (syncRes?.inProgress) {
-            return {
-              ...syncRes,
-              ok: true,
-              inProgress: true,
-              applyDevPending: true,
-              operation: 'sync_and_apply',
-              syncResult: syncRes,
-              summary: `${syncRes.summary || 'Выгрузка sync_workspace продолжается в фоне.'} Шаг apply_dev ещё НЕ выполнен — дождитесь завершения выгрузки (job_status), затем вызовите apply_dev.`,
-            };
-          }
-          return { ...syncRes, operation: 'sync_and_apply', syncResult: syncRes };
-        }
-        onProgress({ stage: 'apply_dev', stageLabel: 'Шаг 2/2: Заливка в Базу Б (apply_dev)' });
-        const applyRes = await executeCrSandboxSync({
-          args: { ...args, operation: 'apply_dev' },
-          state: crState,
-          detectedPlatforms: platforms,
-          sessionCwd,
-          onProgress,
-          signal: runSignal,
-          onSpawnPid,
-        });
-        return {
-          ok: Boolean(applyRes?.ok),
-          operation: 'sync_and_apply',
-          syncResult: syncRes,
-          applyResult: applyRes,
-          summary: applyRes?.ok
-            ? `sync_workspace + apply_dev завершены успешно. ${applyRes.summary || ''}`.trim()
-            : (applyRes?.error || 'Ошибка на этапе apply_dev'),
-          ...(applyRes?.ok ? {} : { error: applyRes?.error || 'Ошибка на этапе apply_dev' }),
-        };
+        );
       }
 
       return executeCrSandboxSync({
@@ -1472,7 +1593,7 @@ export function createKitManagerHandlers(options = {}) {
     }
 
     job.wentBackground = true;
-    registerDshNativeJob(job, sessionId, toolCallId);
+    registerDshNativeJob(job, sessionId, toolCallId, rootCallId || toolCallId);
     const latestUi = await readUiState(kitUiStatePath);
     return {
       ok: true,
@@ -4399,10 +4520,13 @@ export function apply(ctx, config = {}) {
             if (!preCheck.ok) {
               return preCheck;
             }
+            const callId = String(execCtx?.callId || execCtx?.toolCallId || '');
+            const rootCallId = String(execCtx?.rootCallId || callId);
             return routes._startOrRunCrOperation({
               args: args || {},
               sessionId: String(execCtx?.sessionId || execCtx?.agent?.session?.id || ''),
-              toolCallId: String(execCtx?.toolCallId || ''),
+              toolCallId: callId,
+              rootCallId,
               sessionCwd: String(execCtx?.cwd || execCtx?.agent?.cwd || ''),
               signal: execCtx?.signal || null,
               isRepoOp: true,
@@ -4452,10 +4576,13 @@ export function apply(ctx, config = {}) {
               args || {},
             );
             if (gbGuard) return gbGuard;
+            const callId = String(execCtx?.callId || execCtx?.toolCallId || '');
+            const rootCallId = String(execCtx?.rootCallId || callId);
             return routes._startOrRunCrOperation({
               args: args || {},
               sessionId: String(execCtx?.sessionId || execCtx?.agent?.session?.id || ''),
-              toolCallId: String(execCtx?.toolCallId || ''),
+              toolCallId: callId,
+              rootCallId,
               sessionCwd: String(execCtx?.cwd || execCtx?.agent?.cwd || ''),
               signal: execCtx?.signal || null,
               isRepoOp: false,
@@ -4477,7 +4604,7 @@ export function apply(ctx, config = {}) {
               refresh: { type: 'boolean', description: 'Force fresh download bypassing cache TTL' },
             },
           },
-          execute: async (args) => {
+          execute: async (args, execCtx) => {
             const { ui, installBaseDir } = await routes._resolveInstallPaths();
             const liteState = await readOnecLiteState(routes._onecLiteStatePath);
             const wsName = String(args?.workspace || liteState.active || '').trim();
@@ -4485,22 +4612,7 @@ export function apply(ctx, config = {}) {
             const localRoot = ui.oneCLiteMode !== 'shared_http' && wsEntry?.root ? String(wsEntry.root) : null;
             const cacheDir = join(installBaseDir || dirname(routes._kitUiStatePath), 'source-snapshots');
 
-            const callTool = async (toolName, toolArgs) => {
-              const invokeFn = tCtx.tools?.invoke || tCtx.tools?.call || tCtx.tools?.execute;
-              if (typeof invokeFn !== 'function') {
-                throw new Error('Инструмент MCP onec_lite недоступен в текущем хосте DSH (нет tools.invoke/call).');
-              }
-              const candidates = [`mcp__onec_lite__${toolName}`, `mcp__onec-lite__${toolName}`, `onec_lite.${toolName}`, toolName];
-              let lastErr = null;
-              for (const cand of candidates) {
-                try {
-                  return await invokeFn.call(tCtx.tools, cand, toolArgs);
-                } catch (err) {
-                  lastErr = err;
-                }
-              }
-              throw lastErr || new Error(`Не удалось вызвать MCP-инструмент onec_lite:${toolName}`);
-            };
+            const callTool = async (toolName, toolArgs) => invokeHostOnecLiteTool(tCtx.tools, toolName, toolArgs, execCtx);
 
             return snapshotOnecSource(
               { ...(args || {}), workspace: wsName },
@@ -4619,18 +4731,7 @@ export function apply(ctx, config = {}) {
                     configurationRoot: resolvedRepoDir,
                     getSessionToggles: () => routes._getSessionToggles(),
                   });
-                  checksOut.push({
-                    name: 'bsl-analyzer',
-                    status: bslRes.skipped || bslRes.blocked ? 'UNVERIFIED' : (Number(bslRes.errorsCount || 0) === 0 ? 'PASS' : 'FAIL'),
-                    filesChecked: typeof bslRes.filesChecked === 'number' ? bslRes.filesChecked : 0,
-                    durationMs: Date.now() - t0,
-                    details: JSON.stringify({
-                      ok: bslRes.ok,
-                      errorsCount: bslRes.errorsCount,
-                      warningsCount: bslRes.warningsCount,
-                      errors: (bslRes.errors || []).slice(0, 30),
-                    }, null, 2),
-                  });
+                  checksOut.push(mapBslCheckToBuildCheck(bslRes, Date.now() - t0));
                 } else if (changedBslFiles.length > 0) {
                   skippedOut.push('bsl-analyzer skipped (disabled for session or no xml-delta)');
                 }
@@ -4722,7 +4823,7 @@ export function apply(ctx, config = {}) {
         },
         {
           name: 'onec_run_tests',
-          description: 'Run YAxUnit unit tests on a dev/test 1C infobase (never prod), optionally loading test extension, removing safe-mode flags via ibcmd/filecopy, and recording JUnit results into EvidenceLedger.',
+          description: 'Run YAxUnit unit tests on a dev/test 1C infobase (never prod), optionally loading test extension, removing safe-mode flags via ibcmd/COM, and recording JUnit results into EvidenceLedger.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -4773,10 +4874,13 @@ export function apply(ctx, config = {}) {
               stand,
               explicitExe: stand.platform ? '' : (ui.platformExe || ''),
             });
+            const { isBaseA, isBaseB } = classifyStandCrRoles(stand, ui.cr, standsReg);
             const res = await runYaxunitTests({
               exePath,
               stand,
               password,
+              isBaseA,
+              isBaseB,
               extensions: args?.extensions,
               modules: args?.modules,
               tests: args?.tests,
@@ -4867,10 +4971,13 @@ export function apply(ctx, config = {}) {
             const confPath = resolveDefault1cClientConfPath(exePath ? dirname(exePath) : (platforms[0]?.path || ''));
             const unsafeActionConf = inspect1cClientConfCfg(confPath);
 
+            const { isBaseA, isBaseB } = classifyStandCrRoles(stand, ui.cr, standsReg);
             const res = await runVanessaTests({
               exePath,
               stand,
               password,
+              isBaseA,
+              isBaseB,
               featuresDir,
               tags: args?.tags,
               excludeTags: args?.excludeTags,

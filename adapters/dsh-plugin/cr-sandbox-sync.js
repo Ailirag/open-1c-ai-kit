@@ -2810,14 +2810,16 @@ export async function executeCrSandboxSync({
           ref: distinctCheck.devBaseRef || distinctCheck.devBaseDbName || '',
         };
     const baseBKey = getPhysicalInfobaseKey(baseBTargetDescriptor) || distinctCheck.targetLabel || 'default';
+    const hasResumeFrom = Boolean(String(args.resumeFrom || '').trim());
+    const isRealFullRecovery = args.fullImport === true && !hasResumeFrom && args.apply !== false;
     if (existsSync(join(absWorkspace, '.git'))) {
       const sbState = readCrSandboxState(absWorkspace);
-      if (args.resetIntegrityLock === true) {
+      if (args.resetIntegrityLock === true && args.dryRun !== true) {
         const cleared = resetBaseBIntegrityLock(sbState.deliveryLedger, baseBKey);
         writeCrSandboxState(absWorkspace, { deliveryLedger: cleared });
-      } else {
+      } else if (args.resetIntegrityLock !== true) {
         const integrityBlock = isBaseBWriteBlocked(sbState.deliveryLedger, baseBKey);
-        if (integrityBlock.blocked && !args.fullImport) {
+        if (integrityBlock.blocked && !isRealFullRecovery) {
           return {
             ok: false,
             operation: op,
@@ -2825,7 +2827,7 @@ export async function executeCrSandboxSync({
             code: 'DB_INTEGRITY_ERROR',
             integrityLocked: true,
             targetLabel: distinctCheck.targetLabel,
-            error: `Запись в Базу Б («${distinctCheck.targetLabel}») заблокирована после ошибки целостности конфигурации (${integrityBlock.reason}). Проверьте/восстановите ИБ и передайте resetIntegrityLock: true или выполните полную загрузку (fullImport: true).`,
+            error: `Запись в Базу Б («${distinctCheck.targetLabel}») заблокирована после ошибки целостности конфигурации (${integrityBlock.reason}). Проверьте/восстановите ИБ и передайте resetIntegrityLock: true или выполните полную загрузку с обновлением БД (fullImport: true без resumeFrom).`,
           };
         }
       }
@@ -2835,12 +2837,14 @@ export async function executeCrSandboxSync({
       if (!existsSync(join(absWorkspace, '.git'))) return;
       try {
         const cur = readCrSandboxState(absWorkspace);
+        const existingEntry = cur.deliveryLedger?.[baseBKey]?.[bindingId || 'cf'];
+        const keepBroken = Boolean(existingEntry?.integrityBroken) && !(stage === 'appliedToDb' && isRealFullRecovery);
         const nextLedger = recordDeliveryState(cur.deliveryLedger, {
           baseBKey,
           bindingId: bindingId || 'cf',
           stage,
-          integrityBroken,
-          error,
+          integrityBroken: Boolean(integrityBroken || keepBroken),
+          error: error || (keepBroken ? (existingEntry?.lastError || '') : ''),
         });
         writeCrSandboxState(absWorkspace, { deliveryLedger: nextLedger });
       } catch {
@@ -2985,6 +2989,28 @@ export async function executeCrSandboxSync({
           error: `Не удалось сопоставить изменённые файлы ни с одной привязкой (CF/CFE): ${changedFiles.join(', ')}`,
         };
       }
+    }
+
+    if (args.dryRun === true) {
+      return {
+        ok: true,
+        dryRun: true,
+        operation: op,
+        profile: resolvedProfile,
+        devBaseKind: isFileBaseB ? 'file' : 'server',
+        applyEngine,
+        targetLabel: distinctCheck.targetLabel,
+        fullImport,
+        apply: args.apply !== false,
+        files: changedFiles,
+        plannedBindings: applyGroups.map((g) => ({
+          id: g.binding.id,
+          extensionName: g.binding.extensionName || '',
+          targetDir: g.targetDir,
+          filesCount: fullImport ? null : g.bindingRelativeFiles.length,
+        })),
+        summary: `[DRY-RUN] Заливка в Базу Б (${distinctCheck.targetLabel}, ${applyEngine}) не выполнялась: запланировано привязок=${applyGroups.length}, файлов=${changedFiles.length}, fullImport=${fullImport}.`,
+      };
     }
 
     const runApplyDevCriticalSection = async () => {
@@ -3424,7 +3450,7 @@ export async function executeCrSandboxSync({
     }
     }; // end runApplyDevCriticalSection
 
-    if (args.skipInfobaseLock === true || args.dryRun === true) {
+    if (args.skipInfobaseLock === true) {
       return runApplyDevCriticalSection();
     }
     const lockRes = await withInfobaseWriteLock(

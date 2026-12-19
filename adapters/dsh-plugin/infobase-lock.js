@@ -4,9 +4,12 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
+const PROD_TARGET_RE = /(^|[^a-z0-9])(prod|production|prd|live)([^a-z0-9]|$)/i;
+
 /**
  * Authorizes a mutating agent operation against a 1C stand.
- * - Rejects prod / production / non-dev/test roles unconditionally.
+ * - Requires explicit `role === 'dev' || role === 'test'` (missing/unknown roles are rejected fail-closed).
+ * - Rejects prod / production / prd / live targets by role OR connection target unconditionally.
  * - For `partial_load` / `test_load`, requires explicit `allowAgentPartialLoad === true`
  *   (strictly separated from `allow_write` which governs HTTP stand-exec writes).
  */
@@ -15,11 +18,21 @@ export function authorizeStandWrite(stand, { action = 'partial_load' } = {}) {
     return { ok: false, code: 'STAND_NOT_FOUND', error: 'Стенд 1С не задан.' };
   }
   const role = String(stand.role || '').trim().toLowerCase();
-  if (role === 'prod' || role === 'production' || role === 'prd' || (role && !['dev', 'test'].includes(role))) {
+  const targetHay = [stand.server, stand.ref, stand.filePath || stand.file_path, stand.url]
+    .map((v) => String(v || ''))
+    .join(' ');
+  if (role === 'prod' || role === 'production' || role === 'prd' || role === 'live' || PROD_TARGET_RE.test(targetHay)) {
     return {
       ok: false,
       code: 'PROD_FORBIDDEN',
-      error: `Запись в стенд «${stand.name || stand.id || '?'}» (роль: ${role || 'unknown'}) запрещена политикой безопасности (разрешены только dev/test).`,
+      error: `Запись в стенд «${stand.name || stand.id || '?'}» (роль: ${role || 'unknown'}) запрещена политикой безопасности (похоже на prod/live).`,
+    };
+  }
+  if (role !== 'dev' && role !== 'test') {
+    return {
+      ok: false,
+      code: 'TEST_STAND_ROLE_REQUIRED',
+      error: `Запись в стенд «${stand.name || stand.id || '?'}» запрещена: требуется явная роль "dev" или "test" (сейчас: "${role || 'не задана'}").`,
     };
   }
   if (action === 'partial_load' || action === 'test_load') {

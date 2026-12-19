@@ -122,8 +122,66 @@ async function writeAtomic(filePath, data) {
   }
 }
 
+/**
+ * Invoke a host MCP tool supporting both DSH 0.3 batch `tools.execute({ calls, signal, agent })`
+ * and legacy `tools.invoke(name, args)` / `tools.call(name, args)`.
+ */
+export async function invokeHostOnecLiteTool(toolsSvc, toolName, toolArgs, execCtx = null) {
+  const hasInvoke = typeof toolsSvc?.invoke === 'function';
+  const hasCall = typeof toolsSvc?.call === 'function';
+  const hasExecute = typeof toolsSvc?.execute === 'function';
+  if (!hasInvoke && !hasCall && !hasExecute) {
+    throw new Error('Инструмент MCP onec_lite недоступен в текущем хосте DSH (нет tools.execute/invoke/call).');
+  }
+  const candidates = [`mcp__onec_lite__${toolName}`, `mcp__onec-lite__${toolName}`, `onec_lite.${toolName}`, toolName];
+  let lastErr = null;
+  for (const cand of candidates) {
+    try {
+      if (hasInvoke) {
+        return await toolsSvc.invoke(cand, toolArgs);
+      }
+      if (hasCall) {
+        return await toolsSvc.call(cand, toolArgs);
+      }
+      const callId = `snap-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const batchRes = await toolsSvc.execute({
+        calls: [{ id: callId, name: cand, arguments: toolArgs }],
+        signal: execCtx?.signal,
+        agent: execCtx?.agent,
+      });
+      const results = Array.isArray(batchRes?.results) ? batchRes.results : null;
+      if (!results) {
+        if (batchRes && typeof batchRes === 'object' && !batchRes.isError && !batchRes.error) {
+          return batchRes;
+        }
+        throw new Error(String(batchRes?.error || `Некорректный ответ tools.execute для ${cand}`));
+      }
+      const item = results.find((r) => r?.id === callId || r?.callId === callId) || results[0];
+      if (!item || item.isError || item.error || item.ok === false) {
+        const errMsg = typeof item?.error === 'string'
+          ? item.error
+          : (item?.error?.message || item?.result?.error || `Ошибка вызова ${cand}`);
+        throw new Error(String(errMsg));
+      }
+      if (item.result !== undefined) return item.result;
+      if (item.output !== undefined) return item.output;
+      return item;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error(`Не удалось вызвать MCP-инструмент onec_lite:${toolName}`);
+}
+
 /** Extract structured payload from an MCP tools/call response (`structuredContent` or JSON text content). */
 export function extractToolPayload(result) {
+  if (typeof result === 'string') {
+    try {
+      const parsed = JSON.parse(result);
+      if (parsed && typeof parsed === 'object') return extractToolPayload(parsed) || parsed;
+    } catch { /* not JSON */ }
+    return null;
+  }
   if (!result || typeof result !== 'object') return null;
   if (result.structuredContent && typeof result.structuredContent === 'object') return result.structuredContent;
   if (typeof result.text === 'string' && ('total_lines' in result || 'path' in result)) return result;

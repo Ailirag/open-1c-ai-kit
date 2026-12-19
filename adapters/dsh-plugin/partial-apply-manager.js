@@ -2,9 +2,10 @@
 // into an explicitly authorized dev stand (requires `allowAgentPartialLoad === true` and
 // acquires `withInfobaseWriteLock` per physical infobase).
 import { spawn as nodeSpawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 
 import { authorizeStandWrite, withInfobaseWriteLock } from './infobase-lock.js';
 import { checkDiskHeadroom } from './sandbox-hardening.js';
@@ -90,6 +91,19 @@ function readLogText(logPath) {
   } catch {
     return '';
   }
+}
+
+function sha256FileSync(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+function collectFilesRecursive(rootDir, curDir = rootDir, out = []) {
+  for (const ent of readdirSync(curDir, { withFileTypes: true })) {
+    const abs = join(curDir, ent.name);
+    if (ent.isDirectory()) collectFilesRecursive(rootDir, abs, out);
+    else if (ent.isFile()) out.push(relative(rootDir, abs).replace(/\\/g, '/'));
+  }
+  return out;
 }
 
 /**
@@ -191,6 +205,64 @@ export async function applyPartialChangesToStand({
     resolvedExtSnapshots.push({ ...ext, name: snapExtName, snapshotExtDir });
   }
 
+  const fileHashes = manifest?.fileHashes && typeof manifest.fileHashes === 'object' && !Array.isArray(manifest.fileHashes)
+    ? manifest.fileHashes
+    : null;
+  const missingSnapshotFiles = [];
+  const mismatchedSnapshotFiles = [];
+
+  const verifySnapshotFile = (relUnderDelta) => {
+    const normRel = String(relUnderDelta || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normRel) return;
+    const absPath = join(deltaRoot, normRel);
+    if (!existsSync(absPath)) {
+      missingSnapshotFiles.push(normRel);
+      return;
+    }
+    if (fileHashes) {
+      const expected = typeof fileHashes[normRel] === 'string' ? fileHashes[normRel].trim().toLowerCase() : '';
+      const actual = sha256FileSync(absPath);
+      if (!expected || actual !== expected) {
+        mismatchedSnapshotFiles.push({ file: normRel, expected: expected || 'missing-in-manifest', actual });
+      }
+    }
+  };
+
+  if (scopes.mainConfig && scopes.mainConfig.files.length > 0) {
+    for (const f of scopes.mainConfig.files) {
+      verifySnapshotFile(f);
+    }
+  }
+  for (const ext of resolvedExtSnapshots) {
+    for (const f of ext.files || []) {
+      verifySnapshotFile(f);
+    }
+    if (fileHashes) {
+      for (const relInExt of collectFilesRecursive(ext.snapshotExtDir)) {
+        const relUnderDelta = relative(deltaRoot, join(ext.snapshotExtDir, relInExt)).replace(/\\/g, '/');
+        verifySnapshotFile(relUnderDelta);
+      }
+    }
+  }
+  if (missingSnapshotFiles.length > 0) {
+    return {
+      ok: false,
+      code: 'SNAPSHOT_FILE_MISSING',
+      standId: stand.id,
+      missingFiles: [...new Set(missingSnapshotFiles)],
+      error: `В снимке сборки xml-delta/ отсутствуют обязательные файлы (${[...new Set(missingSnapshotFiles)].slice(0, 5).join(', ')}). Пересоберите пакет через onec_git_build(operation="build").`,
+    };
+  }
+  if (mismatchedSnapshotFiles.length > 0) {
+    return {
+      ok: false,
+      code: 'SNAPSHOT_HASH_MISMATCH',
+      standId: stand.id,
+      mismatchedFiles: mismatchedSnapshotFiles.slice(0, 10),
+      error: `Нарушена целостность снимка xml-delta/: несовпадение SHA-256 для ${mismatchedSnapshotFiles.slice(0, 3).map((m) => m.file).join(', ')}. Загрузка отменена.`,
+    };
+  }
+
   const doUpdateDb = updateDb !== false;
   const connArgs = buildConnectionArgs(stand, { password });
   const timeoutMs = Math.max(60, Number(timeoutSec) || 900) * 1000;
@@ -206,8 +278,7 @@ export async function applyPartialChangesToStand({
         const hasSrcPrefix = scopes.mainConfig.files.every((f) => /^src\//i.test(f));
         const deltaSrcDir = hasSrcPrefix ? join(deltaRoot, 'src') : deltaRoot;
         const relFiles = scopes.mainConfig.files
-          .map((f) => (hasSrcPrefix ? f.slice(4) : f))
-          .filter((rel) => existsSync(join(deltaSrcDir, rel)));
+          .map((f) => (hasSrcPrefix ? f.slice(4) : f));
 
         if (relFiles.length > 0) {
           const listFile = join(workTmp, 'files-list.txt');

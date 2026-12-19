@@ -629,7 +629,7 @@ export async function runYaxunitTests({
       }
     }
     if (!useCom) {
-      if (stand.kind !== 'file') return { ok: true, deferred: true, method: 'filecopy' };
+      if (stand.kind !== 'file') return { ok: true, deferred: true, method: 'manual' };
       return {
         ok: false,
         flagsOn: false,
@@ -709,67 +709,15 @@ export async function runYaxunitTests({
     return { ok: true, flags, changed, missing };
   };
 
-  const fixFlagsViaFileCopy = async (names) => {
-    if (!canAgentInstallYaxunit(stand, isBaseB, isBaseA)) {
-      return { ok: false, code: isBaseA ? 'BASE_A_FORBIDDEN' : 'TEST_STAND_ROLE_REQUIRED', error: `Перезаписывать базу «${stand.name || stand.id}» (${standAddress(stand)}) агенту нельзя.` };
-    }
-    const ibcmdPath = deps.findIbcmd ? deps.findIbcmd(exePath) : findIbcmdNear(exePath);
-    if (!ibcmdPath) {
-      return { ok: false, error: `ibcmd рядом с ${exePath} не найден: без него флаги серверной базы снять нельзя.` };
-    }
-    const fcDir = join(dir, 'ext-flags');
-    mkdirSync(fcDir, { recursive: true });
-    const backupDt = join(fcDir, 'base-before.dt');
-    const fileDb = join(fcDir, 'filecopy');
-    const outDt = join(fcDir, 'base-flags-off.dt');
-    const rm = (p) => { try { rmSync(p, { recursive: true, force: true }); } catch { /* ignore */ } };
-    const cleanup = ({ keepBackup = false } = {}) => { rm(fileDb); rm(outDt); if (!keepBackup) { rm(backupDt); rm(fcDir); } };
-    const t0 = Date.now();
-    const dump = await run1c(['DESIGNER', ...conn, '/DumpIB', backupDt], 'ext-flags-dump');
-    steps.push({ ...dump, command: 'DESIGNER /DumpIB' });
-    if (!dump.ok) {
-      cleanup();
-      return { ok: false, error: `Не удалось выгрузить базу ${standAddress(stand)} в DT (код ${dump.exitCode}).` };
-    }
-    const created = await runIbcmd(ibcmdPath, ['infobase', 'create', `--db-path=${fileDb}`, '--create-database', `--restore=${backupDt}`], timeoutMs);
-    steps.push({ step: 'ext-flags-filecopy', ok: created.ok, exitCode: created.exitCode, ...(created.ok ? {} : { log: created.log, error: created.error }), command: 'ibcmd infobase create --create-database --restore=<DT>' });
-    if (!created.ok) {
-      cleanup();
-      return { ok: false, error: `ibcmd не создал файловую копию базы (код ${created.exitCode}).` };
-    }
-    const fixed = await fixFlagsInFileDb(ibcmdPath, fileDb, names, 'ext-flags');
-    const flagsReport = { flags: fixed.flags, ...(fixed.missing.length ? { missing: fixed.missing } : {}) };
-    if (!fixed.ok) {
-      cleanup();
-      return { ok: false, flagsOn: fixed.flagsOn === true, error: fixed.error, ...flagsReport };
-    }
-    steps.push({ step: 'ext-flags-check', ok: true, command: 'ibcmd infobase config extension info/update', changed: fixed.changed, ...flagsReport });
-    if (fixed.changed.length === 0) {
-      cleanup();
-      return { ok: true, method: 'filecopy', changed: [], restored: false, seconds: Math.round((Date.now() - t0) / 1000), ...flagsReport };
-    }
-    const out = await runIbcmd(ibcmdPath, ['infobase', 'dump', `--db-path=${fileDb}`, outDt], timeoutMs);
-    steps.push({ step: 'ext-flags-dump-copy', ok: out.ok, exitCode: out.exitCode, ...(out.ok ? {} : { log: out.log, error: out.error }), command: 'ibcmd infobase dump' });
-    if (!out.ok) {
-      cleanup();
-      return { ok: false, flagsOn: true, error: `ibcmd не выгрузил исправленную копию в DT (код ${out.exitCode}).`, ...flagsReport };
-    }
-    const restore = await run1c(['DESIGNER', ...conn, '/RestoreIB', outDt], 'ext-flags-restore');
-    steps.push({ ...restore, command: 'DESIGNER /RestoreIB' });
-    if (!restore.ok) {
-      const text = `${restore.fullLog || restore.log || ''} ${restore.error || ''}`;
-      cleanup({ keepBackup: true });
-      if (isExclusiveLockError(text)) {
-        return { ok: false, flagsOn: true, code: 'EXCLUSIVE_LOCK', error: `Нет монопольного доступа к базе ${standAddress(stand)}: закройте Конфигуратор и сеансы 1С и повторите.`, backupDt, ...flagsReport };
-      }
-      return { ok: false, flagsOn: true, error: `Загрузка базы (/RestoreIB) завершилась с кодом ${restore.exitCode}. Резервная копия: ${backupDt}.`, backupDt, ...flagsReport };
-    }
-    cleanup();
-    return { ok: true, method: 'filecopy', changed: fixed.changed, restored: true, seconds: Math.round((Date.now() - t0) / 1000), ...flagsReport };
-  };
-
   const fixPendingFlags = async (names) => {
     if (useCom) return { ok: true, skipped: true };
+    if (!canAgentInstallYaxunit(stand, isBaseB, isBaseA)) {
+      return {
+        ok: false,
+        code: isBaseA ? 'BASE_A_FORBIDDEN' : 'TEST_STAND_ROLE_REQUIRED',
+        error: `Изменение флагов расширений в базе «${stand.name || stand.id}» (${standAddress(stand)}) запрещено.`,
+      };
+    }
     if (stand.kind === 'file') {
       const ibcmdPath = deps.findIbcmd ? deps.findIbcmd(exePath) : findIbcmdNear(exePath);
       if (!ibcmdPath) return { ok: false, error: `ibcmd рядом с ${exePath} не найден: снять флаги расширений нельзя.` };
@@ -777,7 +725,14 @@ export async function runYaxunitTests({
       steps.push({ step: 'ext-flags-check', ok: r.ok, command: 'ibcmd infobase config extension info/update', changed: r.changed, flags: r.flags });
       return r.ok ? { ok: true, method: 'ibcmd', ...r } : { ...r, method: 'ibcmd' };
     }
-    return fixFlagsViaFileCopy(names);
+    // Never overwrite a whole server infobase via DumpIB/RestoreIB (risk of silent concurrent data loss).
+    return {
+      ok: false,
+      flagsOn: true,
+      code: 'SERVER_FLAGS_MANUAL_REQUIRED',
+      method: 'manual',
+      error: `Автоматическая перезапись серверной базы «${stand.name || stand.id}» (${standAddress(stand)}) через DumpIB/RestoreIB отключена ради защиты данных. Снимите «Безопасный режим» и «Защиту от опасных действий» у ${names.join(', ')} вручную в Конфигураторе/Предприятии или передайте extensionFlagsVia="com" на Windows.`,
+    };
   };
 
   const pendingFlags = new Set();
@@ -826,12 +781,12 @@ export async function runYaxunitTests({
       let extensionFlagsResult = null;
       const preWarnings = [];
 
-      if (installYaxunit && !canInstallHere) {
+      if ((installYaxunit || loadTestsFrom || fixExtensionFlags) && !canInstallHere) {
         return {
           ok: false,
-          phase: 'install_yaxunit',
+          phase: installYaxunit ? 'install_yaxunit' : (loadTestsFrom ? 'load_tests' : 'extension_flags'),
           code: isBaseA ? 'BASE_A_FORBIDDEN' : 'TEST_STAND_ROLE_REQUIRED',
-          error: `Установка YAxUnit агентом запрещена. ${notAllowedText}`,
+          error: `Изменение расширений агентом запрещено. ${notAllowedText}`,
           steps,
         };
       }
@@ -881,7 +836,7 @@ export async function runYaxunitTests({
           if (safe.deferred) {
             pendingFlags.add(yaxName);
             if (installed.some((n) => n.toLowerCase() === testsExtName.toLowerCase())) pendingFlags.add(testsExtName);
-            yaxunitInstall = { alreadyInstalled: true, safeModeOff: null, safeModeMethod: 'filecopy' };
+            yaxunitInstall = { alreadyInstalled: true, safeModeOff: null, safeModeMethod: 'manual' };
           } else if (!safe.ok && safe.flagsOn) {
             return { ok: false, phase: 'yaxunit_safe_mode', error: safe.error, hint: safe.hint, steps };
           } else if (!safe.ok) {

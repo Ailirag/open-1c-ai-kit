@@ -236,7 +236,8 @@ export function evaluateToolEvidence(toolName, args, result, { sessionCwd = '', 
       ? safeNum(rawPassed, 0)
       : (val.testsPassed === true ? Math.max(0, testsTotal - testsSkippedCount) : 0);
     const allSkipped = testsTotal > 0 && testsPassedCount === 0 && testsSkippedCount >= testsTotal;
-    const testsPassed = val.testsPassed === true && testsPassedCount > 0 && !allSkipped;
+    const statusFailed = val.vanessaStatus !== undefined && val.vanessaStatus !== null && Number(val.vanessaStatus) !== 0;
+    const testsPassed = ok && val.testsPassed === true && !statusFailed && testsPassedCount > 0 && !allSkipped;
     const explicitFiles = Array.isArray(val.checkedFiles)
       ? val.checkedFiles.map(resolveCandidate).filter(Boolean)
       : (Array.isArray(val.coveredFiles) ? val.coveredFiles.map(resolveCandidate).filter(Boolean) : []);

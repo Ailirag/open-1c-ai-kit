@@ -200,68 +200,6 @@ export function createOnecOps({
     return { ok: true, flags, changed, missing };
   };
 
-  const fixFlagsViaFileCopy = async (names) => {
-    const allowed = typeof canRewriteBase === 'function' ? canRewriteBase(stand) : canAgentInstallYaxunit(stand, isBaseB);
-    if (!allowed) {
-      return {
-        ok: false,
-        code: 'DEV_OR_BASE_B_ONLY',
-        error: `Перезаписывать базу «${stand.name || stand.id}» (${standAddress(stand)}) агенту нельзя: флаги расширений через файловую копию снимаются только в разрешённых для записи тестовых базах.`,
-      };
-    }
-    const ibcmdPath = findIbcmd();
-    if (!ibcmdPath) return { ok: false, error: `ibcmd рядом с ${exePath} не найден: без него флаги серверной базы снять нельзя.` };
-    const fcDir = join(dir, 'ext-flags');
-    mkdirSync(fcDir, { recursive: true });
-    const backupDt = join(fcDir, 'base-before.dt');
-    const fileDb = join(fcDir, 'filecopy');
-    const outDt = join(fcDir, 'base-flags-off.dt');
-    const rm = (p) => { try { rmSync(p, { recursive: true, force: true }); } catch { /* ignore */ } };
-    const cleanup = ({ keepBackup = false } = {}) => { rm(fileDb); rm(outDt); if (!keepBackup) { rm(backupDt); rm(fcDir); } };
-    const t0 = Date.now();
-    const dump = await run1c(['DESIGNER', ...conn, '/DumpIB', backupDt], 'ext-flags-dump');
-    steps.push({ ...dump, command: 'DESIGNER /DumpIB (копия базы для чтения флагов)' });
-    if (!dump.ok) {
-      cleanup();
-      return { ok: false, error: `Не удалось выгрузить базу ${standAddress(stand)} в DT (код ${dump.exitCode}${dump.timedOut ? ', таймаут' : ''}). Флаги расширений не проверены.` };
-    }
-    const created = await runIbcmd(ibcmdPath, ['infobase', 'create', `--db-path=${fileDb}`, '--create-database', `--restore=${backupDt}`], timeoutMs);
-    steps.push({ step: 'ext-flags-filecopy', ok: created.ok, exitCode: created.exitCode, ...(created.ok ? {} : { log: created.log, error: created.error }), command: 'ibcmd infobase create --create-database --restore=<DT>' });
-    if (!created.ok) {
-      cleanup();
-      return { ok: false, error: `ibcmd не создал файловую копию базы (код ${created.exitCode}${created.log ? `: ${created.log.slice(0, 300)}` : ''}).` };
-    }
-    const fixed = await fixFlagsInFileDb(ibcmdPath, fileDb, names, 'ext-flags');
-    const flagsReport = { flags: fixed.flags, ...(fixed.missing.length ? { missing: fixed.missing } : {}) };
-    if (!fixed.ok) {
-      cleanup();
-      return { ok: false, flagsOn: fixed.flagsOn === true, error: fixed.error, ...flagsReport };
-    }
-    steps.push({ step: 'ext-flags-check', ok: true, command: 'ibcmd infobase config extension info/update', changed: fixed.changed, ...flagsReport });
-    if (fixed.changed.length === 0) {
-      cleanup();
-      return { ok: true, method: 'filecopy', changed: [], restored: false, seconds: Math.round((Date.now() - t0) / 1000), ...flagsReport };
-    }
-    const out = await runIbcmd(ibcmdPath, ['infobase', 'dump', `--db-path=${fileDb}`, outDt], timeoutMs);
-    steps.push({ step: 'ext-flags-dump-copy', ok: out.ok, exitCode: out.exitCode, ...(out.ok ? {} : { log: out.log, error: out.error }), command: 'ibcmd infobase dump' });
-    if (!out.ok) {
-      cleanup();
-      return { ok: false, flagsOn: true, error: `ibcmd не выгрузил исправленную копию в DT (код ${out.exitCode}). База ${standAddress(stand)} не изменялась.`, ...flagsReport };
-    }
-    const restore = await run1c(['DESIGNER', ...conn, '/RestoreIB', outDt], 'ext-flags-restore');
-    steps.push({ ...restore, command: 'DESIGNER /RestoreIB (база с выключенными флагами)' });
-    if (!restore.ok) {
-      const text = `${restore.fullLog || restore.log || ''} ${restore.error || ''}`;
-      cleanup({ keepBackup: true });
-      if (isExclusiveLockError(text)) {
-        return { ok: false, flagsOn: true, code: 'EXCLUSIVE_LOCK', error: `Нет монопольного доступа к базе ${standAddress(stand)}: закройте Конфигуратор и сеансы 1С с этой базой и повторите вызов. База не изменена (флаги ${fixed.changed.join(', ')} по-прежнему включены).`, backupDt, ...flagsReport };
-      }
-      return { ok: false, flagsOn: true, error: `Загрузка базы с выключенными флагами (/RestoreIB) завершилась с кодом ${restore.exitCode}${restore.timedOut ? ' (таймаут)' : ''}: ${text.trim().slice(0, 300) || 'журнал пуст'}. Резервная копия базы до операции: ${backupDt}.`, backupDt, ...flagsReport };
-    }
-    cleanup();
-    return { ok: true, method: 'filecopy', changed: fixed.changed, restored: true, seconds: Math.round((Date.now() - t0) / 1000), ...flagsReport };
-  };
-
   const fixExtensionFlags = async (names) => {
     const filePath = stand.filePath || stand.file_path || '';
     if (stand.kind === 'file') {
@@ -271,7 +209,15 @@ export function createOnecOps({
       steps.push({ step: 'ext-flags-check', ok: r.ok, command: 'ibcmd infobase config extension info/update', changed: r.changed, flags: r.flags });
       return { ...r, method: 'ibcmd' };
     }
-    return fixFlagsViaFileCopy(names);
+    // Never overwrite a whole server infobase via DumpIB -> RestoreIB (risk of silent concurrent data loss).
+    const extList = Array.isArray(names) && names.length ? names.join(', ') : '(расширение)';
+    return {
+      ok: false,
+      code: 'SERVER_FLAGS_MANUAL_REQUIRED',
+      flagsOn: true,
+      method: 'manual',
+      error: `Автоматическая перезапись серверной базы «${stand.name || stand.id}» (${standAddress(stand)}) через DumpIB/RestoreIB отключена ради защиты данных. Снимите флаги «Безопасный режим» и «Защита от опасных действий» у ${extList} вручную в Конфигураторе/Предприятии (или используйте extensionFlagsVia="com" на Windows).`,
+    };
   };
 
   const removeLogs = () => {

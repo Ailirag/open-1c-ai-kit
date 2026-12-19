@@ -357,32 +357,97 @@ export function findPortOwnerDefault(port) {
   }
 }
 
+function parseConnectionTarget(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const fileM = /(?:^|[\s;])(?:File\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\s]+))|\/F\s+(?:"([^"]+)"|'([^']+)'|(\S+)))/i.exec(s);
+  if (fileM) {
+    const p = (fileM[1] || fileM[2] || fileM[3] || fileM[4] || fileM[5] || fileM[6] || '')
+      .trim()
+      .replace(/\//g, '\\')
+      .replace(/\\+$/, '')
+      .toLowerCase();
+    return p ? { kind: 'file', path: p } : null;
+  }
+  const srvM = /Srvr\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\s]+))/i.exec(s);
+  const refM = /Ref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\s]+))/i.exec(s);
+  if (srvM && refM) {
+    const server = (srvM[1] || srvM[2] || srvM[3] || '').trim().toLowerCase();
+    const ref = (refM[1] || refM[2] || refM[3] || '').trim().toLowerCase();
+    return server && ref ? { kind: 'server', server, ref } : null;
+  }
+  const slashFlagM = /(?:^|\s)\/S\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i.exec(s);
+  if (slashFlagM) {
+    const spec = (slashFlagM[1] || slashFlagM[2] || slashFlagM[3] || '').trim();
+    const sepIdx = Math.max(spec.indexOf('\\'), spec.indexOf('/'));
+    if (sepIdx > 0) {
+      const server = spec.slice(0, sepIdx).trim().toLowerCase();
+      const ref = spec.slice(sepIdx + 1).trim().toLowerCase();
+      if (server && ref) return { kind: 'server', server, ref };
+    }
+  }
+  if (/^[a-z]:[\\/]|^\\\\/i.test(s)) {
+    return { kind: 'file', path: s.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase() };
+  }
+  const bareServerRef = /^([^\\/\s;"]+)\\([^\\/\s;"]+)$/.exec(s) || /^([^\\/\s;"]+)\/([^\\/\s;"]+)$/.exec(s);
+  if (bareServerRef) {
+    return { kind: 'server', server: bareServerRef[1].trim().toLowerCase(), ref: bareServerRef[2].trim().toLowerCase() };
+  }
+  return { kind: 'ref', ref: s.toLowerCase() };
+}
+
 export function infobaseProcessKey(connection) {
   const c = String(connection || '');
   const file = /File\s*=\s*"?([^";]+)"?/i.exec(c);
   if (file) return file[1].trim().replace(/[\\/]+$/, '');
+  const srv = /Srvr\s*=\s*"?([^";]+)"?/i.exec(c);
   const ref = /Ref\s*=\s*"?([^";]+)"?/i.exec(c);
+  if (srv && ref) return `${srv[1].trim()}\\${ref[1].trim()}`;
   return ref ? ref[1].trim() : '';
 }
 
-export function filterTestClientProcesses(list, { sinceMs = 0, infobaseKey = '' } = {}) {
-  const key = String(infobaseKey || '').toLowerCase();
-  if (!key) return [];
-  return (list || []).filter((p) => p && p.pid
-    && /\/TESTCLIENT\b/i.test(String(p.cmd || ''))
-    && String(p.cmd || '').toLowerCase().includes(key)
-    && Number(p.created || 0) >= Number(sinceMs || 0) - 2000);
+export function filterTestClientProcesses(list, { sinceMs = 0, infobaseKey = '', connection = '', testClientPort = null } = {}) {
+  const target = parseConnectionTarget(connection || infobaseKey);
+  if (!target) return [];
+  const wantedPort = Number(testClientPort);
+  const hasWantedPort = Number.isInteger(wantedPort) && wantedPort > 0;
+  return (list || []).filter((p) => {
+    if (!p || !p.pid) return false;
+    const cmd = String(p.cmd || '');
+    if (!/\/TESTCLIENT\b/i.test(cmd)) return false;
+    if (Number(p.created || 0) < Number(sinceMs || 0) - 2000) return false;
+
+    const portM = /(?:^|\s)[-/]TPort(?:\s+|=)(\d+)(?=\s|$)/i.exec(cmd);
+    if (hasWantedPort) {
+      if (portM && Number(portM[1]) !== wantedPort) return false;
+    }
+
+    const procTarget = parseConnectionTarget(cmd);
+    if (!procTarget) return false;
+    if (target.kind === 'file') {
+      return procTarget.kind === 'file' && procTarget.path === target.path;
+    }
+    if (target.kind === 'server') {
+      return procTarget.kind === 'server'
+        && procTarget.server === target.server
+        && procTarget.ref === target.ref;
+    }
+    if (target.kind === 'ref') {
+      return procTarget.kind === 'server' && procTarget.ref === target.ref;
+    }
+    return false;
+  });
 }
 
-export function findTestClientsDefault({ sinceMs = 0, infobaseKey = '' } = {}) {
-  if (process.platform !== 'win32' || !infobaseKey) return [];
+export function findTestClientsDefault({ sinceMs = 0, infobaseKey = '', connection = '', testClientPort = null } = {}) {
+  if (process.platform !== 'win32' || (!infobaseKey && !connection)) return [];
   try {
     const ps = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; @(Get-CimInstance Win32_Process -Filter \"Name='1cv8c.exe' OR Name='1cv8.exe'\" | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; created = [long]([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds(); cmd = [string]$_.CommandLine } }) | ConvertTo-Json -Compress";
     const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
     const raw = String(r.stdout || '').trim();
     if (!raw) return [];
     const list = [].concat(JSON.parse(raw));
-    return filterTestClientProcesses(list, { sinceMs, infobaseKey });
+    return filterTestClientProcesses(list, { sinceMs, infobaseKey, connection, testClientPort });
   } catch {
     return [];
   }
@@ -703,12 +768,13 @@ export async function runVanessaTests({
       });
       steps.push({ ...runRes, command: `1cv8c /TestManager /Execute ${basename(epfRes.path)} /C StartFeaturePlayer;QuietInstallVanessaExt;VAParams=…` });
 
+      const connStr = buildInfobaseConnectionString(stand);
       const leftovers = new Map();
       const portOwner = findPortOwner(port);
       if (portOwner?.pid && isOnecClientImage(portOwner.image)) leftovers.set(portOwner.pid, `порт ${port}`);
-      for (const p of findTestClients({ sinceMs: runStartedAt, infobaseKey: infobaseProcessKey(buildInfobaseConnectionString(stand)) })) {
+      for (const p of findTestClients({ sinceMs: runStartedAt, infobaseKey: infobaseProcessKey(connStr), connection: connStr, testClientPort: port })) {
         if (!leftovers.has(p.pid)) {
-          const portM = /-TPort\s+(\d+)/i.exec(String(p.cmd || ''));
+          const portM = /(?:^|\s)[-/]TPort(?:\s+|=)(\d+)/i.exec(String(p.cmd || ''));
           leftovers.set(p.pid, portM ? `порт ${portM[1]}` : 'клиент тестирования');
         }
       }
@@ -789,7 +855,39 @@ export async function runVanessaTests({
 
       const { reportFiles, ...counts } = summary;
       const broken = counts.failed + counts.errors;
-      const testsPassed = counts.total > 0 && counts.passed > 0 && broken === 0 && (status === null || status === 0);
+      const processOk = Boolean(runRes.ok) && !runRes.timedOut && !runRes.stalledAtStartup;
+      if (!processOk) {
+        return {
+          ok: false,
+          testsPassed: false,
+          phase: 'process_failed',
+          code: 'VANESSA_PROCESS_FAILED',
+          error: `Процесс 1С Vanessa Automation завершился с ошибкой (exitCode=${runRes.exitCode}${status !== null ? `, статус VA ${status}` : ''}). Частичный отчёт jUnit нельзя считать успешным прогоном.`,
+          ...base,
+          ...counts,
+          reportDir: junitDir,
+          reportFiles,
+          vanessaLog: vaLog,
+          steps: failSteps(),
+        };
+      }
+      if (status === null) {
+        return {
+          ok: false,
+          testsPassed: false,
+          phase: 'incomplete',
+          code: 'VANESSA_STATUS_MISSING',
+          error: 'Vanessa Automation не записала файл статуса завершения (status.txt). Прогон нельзя считать завершённым.',
+          ...base,
+          ...counts,
+          reportDir: junitDir,
+          reportFiles,
+          vanessaLog: vaLog,
+          steps: failSteps(),
+        };
+      }
+
+      const testsPassed = processOk && status === 0 && counts.total > 0 && counts.passed > 0 && broken === 0;
       let warning = '';
       if (counts.total === 0) warning = 'Сценариев в отчёте нет: проверьте теги и список scenarios.';
       else if (broken > 0) warning = `Упало сценариев: ${broken} из ${counts.total}.`;

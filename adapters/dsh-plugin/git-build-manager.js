@@ -66,6 +66,60 @@ function sha256File(filePath) {
   });
 }
 
+function collectDirFilesSorted(rootDir, curDir = rootDir, out = []) {
+  for (const entry of readdirSync(curDir, { withFileTypes: true })) {
+    const abs = join(curDir, entry.name);
+    if (entry.isDirectory()) collectDirFilesSorted(rootDir, abs, out);
+    else if (entry.isFile()) out.push(relative(rootDir, abs).replace(/\\/g, '/'));
+  }
+  if (curDir === rootDir) out.sort();
+  return out;
+}
+
+async function computeDirFileHashes(rootDir) {
+  const relFiles = collectDirFilesSorted(rootDir);
+  const fileHashes = {};
+  const digestLines = [];
+  for (const relPath of relFiles) {
+    const h = await sha256File(join(rootDir, relPath));
+    fileHashes[relPath] = h;
+    digestLines.push(`${relPath}\0${h}\n`);
+  }
+  const aggregateSha256 = sha256Text(digestLines.join(''));
+  return { fileHashes, aggregateSha256 };
+}
+
+function formatUntrackedUnifiedDiff(absRepo, relFile) {
+  const norm = String(relFile || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const absFile = join(absRepo, relFile);
+  try {
+    if (!existsSync(absFile) || statSync(absFile).isDirectory()) return '';
+    const buf = readFileSync(absFile);
+    const probeLen = Math.min(buf.length, 8192);
+    let isBinary = false;
+    for (let i = 0; i < probeLen; i += 1) {
+      if (buf[i] === 0) { isBinary = true; break; }
+    }
+    if (isBinary) {
+      return `diff --git a/${norm} b/${norm}\nnew file mode 100644\nBinary files /dev/null and b/${norm} differ`;
+    }
+    const text = buf.toString('utf8');
+    const lines = text.length === 0 ? [] : text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
+    const hunkHeader = lines.length === 0 ? '@@ -0,0 +0,0 @@' : `@@ -0,0 +1,${lines.length} @@`;
+    const body = lines.map((l) => `+${l}`).join('\n');
+    return [
+      `diff --git a/${norm} b/${norm}`,
+      'new file mode 100644',
+      '--- /dev/null',
+      `+++ b/${norm}`,
+      hunkHeader,
+      ...(body ? [body] : []),
+    ].join('\n');
+  } catch {
+    return `diff --git a/${norm} b/${norm}\nnew file mode 100644\n# Unable to read untracked file content`;
+  }
+}
+
 function copyDirRecursiveSafe(srcDir, dstDir) {
   mkdirSync(dstDir, { recursive: true });
   for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
@@ -759,6 +813,22 @@ export async function packageGitBuildArtifact({
       error: 'Сборка полного бинарного .cf отключена по умолчанию. Используйте artifactKind="patch_xml" или передайте allowBinaryCf: true явно.',
     };
   }
+  const cleanCompiledPath = safeStr(compiledArtifactPath).trim();
+  if (cleanCompiledPath && !existsSync(cleanCompiledPath)) {
+    return {
+      ok: false,
+      code: 'COMPILED_ARTIFACT_NOT_FOUND',
+      error: `Переданный compiledArtifactPath не найден: ${cleanCompiledPath}.`,
+    };
+  }
+  if ((kind === 'epf' || kind === 'erf' || kind === 'cf') && !cleanCompiledPath) {
+    return {
+      ok: false,
+      code: 'ARTIFACT_KIND_UNSUPPORTED',
+      artifactKind: kind,
+      error: `Сборка артефакта типа "${kind}" без готового compiledArtifactPath не поддерживается в onec_git_build. Для сборки автономного .epf/.erf/.cf используйте onec_build_artifact или передайте compiledArtifactPath; для XML-дельты, Stub-CF или расширения используйте artifactKind="patch_xml", "stub_cf" или "cfe".`,
+    };
+  }
 
   const absRepo = safeStr(repoDir).trim() ? resolve(safeStr(repoDir).trim()) : '';
   if (!absRepo || !existsSync(absRepo)) {
@@ -826,13 +896,46 @@ export async function packageGitBuildArtifact({
         : Promise.resolve({ ok: true, stdout: '' }),
     ]);
 
-    const baseSha = shaRes.ok ? shaRes.stdout.trim() : 'unknown';
+    if (!statusRes.ok) {
+      const cls = classify1cOperationError(statusRes.stderr);
+      return {
+        ok: false,
+        code: 'GIT_STATUS_FAILED',
+        error: `git status завершился с ошибкой: ${cls.firstLine || String(statusRes.stderr || '').slice(0, 300)}`,
+      };
+    }
+    if (!diffRes.ok) {
+      const cls = classify1cOperationError(diffRes.stderr);
+      return {
+        ok: false,
+        code: 'GIT_DIFF_FAILED',
+        error: `git diff ${diffTarget} завершился с ошибкой: ${cls.firstLine || String(diffRes.stderr || '').slice(0, 300)}`,
+      };
+    }
+    if (!committedNamesRes.ok) {
+      const cls = classify1cOperationError(committedNamesRes.stderr);
+      return {
+        ok: false,
+        code: 'GIT_DIFF_FAILED',
+        error: `git diff --name-only ${diffTarget}...HEAD завершился с ошибкой: ${cls.firstLine || String(committedNamesRes.stderr || '').slice(0, 300)}`,
+      };
+    }
+    if (!shaRes.ok) {
+      const cls = classify1cOperationError(shaRes.stderr);
+      return {
+        ok: false,
+        code: 'GIT_HEAD_FAILED',
+        error: `git rev-parse HEAD завершился с ошибкой: ${cls.firstLine || String(shaRes.stderr || '').slice(0, 300)}`,
+      };
+    }
+
+    const baseSha = shaRes.stdout.trim();
     const shortSha = baseSha.slice(0, 8) || 'unknown';
     const mirrorCommitDate = dateRes.ok ? dateRes.stdout.trim() : '';
     const branch = branchRes.ok ? branchRes.stdout.trim() : '';
     const porcelain = parsePorcelainStatus(statusRes.stdout);
-    const diffText = diffRes.ok ? diffRes.stdout : '';
-    const committedFiles = committedNamesRes.ok && committedNamesRes.stdout
+    const diffText = diffRes.stdout;
+    const committedFiles = committedNamesRes.stdout
       ? committedNamesRes.stdout.split('\0').filter(Boolean)
       : [];
 
@@ -895,8 +998,9 @@ export async function packageGitBuildArtifact({
 
     const patchParts = [];
     if (diffText.trim()) patchParts.push(diffText.trimEnd());
-    if (porcelain.untracked.length > 0) {
-      patchParts.push(`# Untracked files (${porcelain.untracked.length}):\n${porcelain.untracked.map((f) => `# + ${f}`).join('\n')}`);
+    for (const relUntracked of porcelain.untracked) {
+      const chunk = formatUntrackedUnifiedDiff(absRepo, relUntracked);
+      if (chunk) patchParts.push(chunk);
     }
     const patchContent = `${patchParts.join('\n\n')}\n`;
     const patchPath = join(buildDir, 'changes.patch');
@@ -905,10 +1009,12 @@ export async function packageGitBuildArtifact({
 
     let artifactPath = '';
     let artifactSha256 = '';
+    let xmlDeltaSha256 = '';
+    let fileHashes = {};
     const fullExtensionSnapshots = [];
-    if (compiledArtifactPath && existsSync(compiledArtifactPath)) {
-      const destFile = join(artifactDir, basename(compiledArtifactPath));
-      copyFileSync(compiledArtifactPath, destFile);
+    if (cleanCompiledPath) {
+      const destFile = join(artifactDir, basename(cleanCompiledPath));
+      copyFileSync(cleanCompiledPath, destFile);
       artifactPath = destFile;
       artifactSha256 = await sha256File(destFile);
     } else {
@@ -935,8 +1041,11 @@ export async function packageGitBuildArtifact({
           fullExtensionSnapshots.push(extDirName);
         }
       }
+      const hashed = await computeDirFileHashes(deltaDir);
+      fileHashes = hashed.fileHashes;
+      xmlDeltaSha256 = hashed.aggregateSha256;
       artifactPath = deltaDir;
-      artifactSha256 = patchSha256;
+      artifactSha256 = xmlDeltaSha256;
     }
 
     const externalChecks = Array.isArray(checks) ? checks.map((c) => ({ ...(c && typeof c === 'object' ? c : {}), _checkSource: 'external' })) : [];
@@ -1003,6 +1112,19 @@ export async function packageGitBuildArtifact({
         }
       } catch (err) {
         binaryWarnings.push(`Ошибка сборки бинарного артефакта (сохранён xml-delta/ + changes.patch): ${String(err?.message || err).slice(0, 200)}`);
+      }
+    }
+    if (!cleanCompiledPath && (kind === 'stub_cf' || kind === 'cfe')) {
+      const hasRequestedBinary = binaryArtifacts.some((a) => a.kind === kind);
+      if (!hasRequestedBinary) {
+        return {
+          ok: false,
+          code: 'BINARY_ARTIFACT_BUILD_FAILED',
+          artifactKind: kind,
+          buildDir,
+          binaryWarnings,
+          error: `Запрошенный тип артефакта "${kind}" не был собран (${binaryWarnings.join('; ') || 'бинарный сборщик отключён или не вернул целевой артефакт'}).`,
+        };
       }
     }
 
@@ -1088,6 +1210,8 @@ export async function packageGitBuildArtifact({
       extensionName: resolvedExtensionName,
       artifactPath: relative(buildDir, artifactPath).replace(/\\/g, '/'),
       artifactSha256,
+      ...(xmlDeltaSha256 ? { xmlDeltaSha256 } : {}),
+      fileHashes,
       patchSha256,
       buildStubCfEnabled: buildStubCf !== false,
       binaryArtifacts,
