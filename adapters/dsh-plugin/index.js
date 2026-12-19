@@ -209,17 +209,18 @@ export function mapBslCheckToBuildCheck(bslRes = {}, durationMs = 0) {
   const rawErrorsCount = bslRes?.errorsCount;
   const hasValidErrorsCount = typeof rawErrorsCount === 'number' && Number.isInteger(rawErrorsCount) && rawErrorsCount >= 0;
   const errorsCount = hasValidErrorsCount ? rawErrorsCount : null;
-  const failed = (hasValidErrorsCount && errorsCount > 0) || bslRes?.ok === false;
+  const failed = hasValidErrorsCount && (errorsCount > 0 || bslRes?.ok === false);
   const explicitlyVerified = Boolean(
     hasValidErrorsCount
     && errorsCount === 0
+    && bslRes?.ok !== false
     && bslRes?.verified === true
     && !bslRes?.skipped
     && !bslRes?.blocked
     && !bslRes?.bslCheckDegraded
     && !bslRes?.degraded,
   );
-  const status = failed ? 'FAIL' : (explicitlyVerified ? 'PASS' : 'UNVERIFIED');
+  const status = !hasValidErrorsCount ? 'UNVERIFIED' : (failed ? 'FAIL' : (explicitlyVerified ? 'PASS' : 'UNVERIFIED'));
   return {
     name: 'bsl-analyzer',
     status,

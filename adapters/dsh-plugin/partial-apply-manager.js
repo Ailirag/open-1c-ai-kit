@@ -3,7 +3,7 @@
 // acquires `withInfobaseWriteLock` per physical infobase).
 import { spawn as nodeSpawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 
@@ -97,13 +97,35 @@ function sha256FileSync(filePath) {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex');
 }
 
-function collectFilesRecursive(rootDir, curDir = rootDir, out = []) {
+function collectFilesRecursive(rootDir, curDir = rootDir, out = { files: [], symlinks: [] }) {
   for (const ent of readdirSync(curDir, { withFileTypes: true })) {
     const abs = join(curDir, ent.name);
+    const rel = relative(rootDir, abs).replace(/\\/g, '/');
+    if (ent.isSymbolicLink()) {
+      out.symlinks.push(rel);
+      continue;
+    }
     if (ent.isDirectory()) collectFilesRecursive(rootDir, abs, out);
-    else if (ent.isFile()) out.push(relative(rootDir, abs).replace(/\\/g, '/'));
+    else if (ent.isFile()) out.files.push(rel);
   }
   return out;
+}
+
+function hasSymlinkComponentUnder(baseDir, targetPath) {
+  const absBase = resolve(baseDir);
+  const absTarget = resolve(targetPath);
+  const rel = relative(absBase, absTarget);
+  if (!rel || rel.startsWith('..')) return false;
+  let cur = absBase;
+  for (const part of rel.split(/[\\/]+/).filter(Boolean)) {
+    cur = join(cur, part);
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 /**
@@ -254,8 +276,29 @@ export async function applyPartialChangesToStand({
       verifySnapshotFile(f);
     }
   }
-  // 3. Disk -> Manifest: enumerate EVERY file on disk inside deltaRoot (mainConfig + extensions + root) to reject any unexpected/injected file.
-  for (const relOnDisk of collectFilesRecursive(deltaRoot)) {
+  // 3. Disk -> Manifest: enumerate EVERY entry inside deltaRoot (mainConfig + extensions + root), rejecting symlinks and unexpected/injected files.
+  const diskWalk = collectFilesRecursive(deltaRoot);
+  if (diskWalk.symlinks.length > 0) {
+    return {
+      ok: false,
+      code: 'SNAPSHOT_SYMLINK_FORBIDDEN',
+      standId: stand.id,
+      symlinks: diskWalk.symlinks.slice(0, 10),
+      error: `В снимке xml-delta/ обнаружены символические ссылки (${diskWalk.symlinks.slice(0, 3).join(', ')}). Загрузка отменена ради целостности снимка.`,
+    };
+  }
+  for (const ext of resolvedExtSnapshots) {
+    if (hasSymlinkComponentUnder(deltaRoot, ext.snapshotExtDir)) {
+      return {
+        ok: false,
+        code: 'SNAPSHOT_SYMLINK_FORBIDDEN',
+        standId: stand.id,
+        symlinks: [relative(deltaRoot, ext.snapshotExtDir).replace(/\\/g, '/')],
+        error: `Каталог расширения «${ext.name}» в снимке xml-delta/ содержит символическую ссылку. Загрузка отменена.`,
+      };
+    }
+  }
+  for (const relOnDisk of diskWalk.files) {
     verifySnapshotFile(relOnDisk);
   }
   // 4. Mandatory aggregate xmlDeltaSha256 verification.

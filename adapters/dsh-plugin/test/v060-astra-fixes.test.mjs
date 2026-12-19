@@ -670,6 +670,17 @@ test('Astra fix P1-09: degraded or missing-verified BSL fallback maps to UNVERIF
     }, 45);
     assert.equal(badCnt.status, 'UNVERIFIED', `malformed errorsCount=${String(badErrCount)} must map to UNVERIFIED`);
     assert.equal(badCnt.verified, false);
+
+    const badCntNotOk = mapBslCheckToBuildCheck({
+      ok: false,
+      verified: false,
+      filesChecked: 3,
+      errorsCount: badErrCount,
+      warningsCount: 0,
+      errors: [],
+    }, 45);
+    assert.equal(badCntNotOk.status, 'UNVERIFIED', `ok:false with malformed errorsCount=${String(badErrCount)} must map to UNVERIFIED`);
+    assert.equal(badCntNotOk.verified, false);
   }
 
   const verifiedPass = mapBslCheckToBuildCheck({
