@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -630,6 +630,47 @@ test('Astra fix P1-10 & P1-11: git diff failure, per-file SHA-256 snapshot tampe
     assert.equal(missing.ok, false);
     assert.equal(missing.code, 'SNAPSHOT_FILE_MISSING');
     assert.equal(spawnCount, 0);
+
+    // P1-10: Symlinked directory inside xml-delta/extensions/ MUST be rejected with SNAPSHOT_SYMLINK_FORBIDDEN
+    // BEFORE reading Configuration.xml or validating manifest hashes (zero snapshot reads before symlink check).
+    const outsideDir = join(dir, 'outside-secret');
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(outsideDir, 'Configuration.xml'), '<MetaDataObject><Configuration><Properties><Name>PwnExt</Name></Properties></Configuration></MetaDataObject>', 'utf8');
+    const extSnapDir = join(extBuilt.buildDir, 'artifact', 'xml-delta', 'extensions', 'ExtA');
+    rmSync(extSnapDir, { recursive: true, force: true });
+    symlinkSync(outsideDir, extSnapDir, process.platform === 'win32' ? 'junction' : 'dir');
+    const symRejected = await applyPartialChangesToStand({
+      repoDir,
+      expectedRepoDir: repoDir,
+      buildDir: extBuilt.buildDir,
+      manifest: { ...extBuilt.manifest, fullExtensionSnapshots: [], fileHashes: {} },
+      stand,
+      exePath: '1cv8.exe',
+      spawnFn: createFakeSpawn(() => { spawnCount += 1; return { code: 0 }; }),
+    });
+    assert.equal(symRejected.ok, false);
+    assert.equal(symRejected.code, 'SNAPSHOT_SYMLINK_FORBIDDEN', `Expected SNAPSHOT_SYMLINK_FORBIDDEN before any read/manifest check, got: ${JSON.stringify(symRejected)}`);
+    assert.equal(spawnCount, 0);
+
+    // P1-10 TOCTOU isolation: valid apply passes an isolated verified-delta temp directory to 1cv8 (never raw xml-delta)
+    writeFileSync(snapFile, origContent, 'utf8');
+    let capturedLoadDir = '';
+    const okIsolated = await applyPartialChangesToStand({
+      repoDir,
+      expectedRepoDir: repoDir,
+      buildDir: built.buildDir,
+      manifest: built.manifest,
+      stand,
+      exePath: '1cv8.exe',
+      spawnFn: createFakeSpawn((_cmd, args) => {
+        const idx = args.indexOf('/LoadConfigFromFiles');
+        if (idx >= 0) capturedLoadDir = String(args[idx + 1] || '');
+        return { code: 0 };
+      }),
+    });
+    assert.equal(okIsolated.ok, true, `Expected clean partial apply to succeed, got: ${JSON.stringify(okIsolated)}`);
+    assert.ok(capturedLoadDir.includes('verified-delta'), `1cv8 must load from isolated verified-delta staging dir, got: ${capturedLoadDir}`);
+    assert.ok(!capturedLoadDir.startsWith(join(built.buildDir, 'artifact', 'xml-delta')), '1cv8 must not load directly from mutable xml-delta');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

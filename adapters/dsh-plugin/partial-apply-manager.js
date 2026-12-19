@@ -3,9 +3,22 @@
 // acquires `withInfobaseWriteLock` per physical infobase).
 import { spawn as nodeSpawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 
 import { authorizeStandWrite, withInfobaseWriteLock } from './infobase-lock.js';
 import { checkDiskHeadroom } from './sandbox-hardening.js';
@@ -93,11 +106,7 @@ function readLogText(logPath) {
   }
 }
 
-function sha256FileSync(filePath) {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
-}
-
-function collectFilesRecursive(rootDir, curDir = rootDir, out = { files: [], symlinks: [] }) {
+function collectFilesRecursive(rootDir, curDir = rootDir, out = { files: [], symlinks: [], nonRegular: [] }) {
   for (const ent of readdirSync(curDir, { withFileTypes: true })) {
     const abs = join(curDir, ent.name);
     const rel = relative(rootDir, abs).replace(/\\/g, '/');
@@ -107,8 +116,64 @@ function collectFilesRecursive(rootDir, curDir = rootDir, out = { files: [], sym
     }
     if (ent.isDirectory()) collectFilesRecursive(rootDir, abs, out);
     else if (ent.isFile()) out.files.push(rel);
+    else out.nonRegular.push(rel);
   }
   return out;
+}
+
+function isInsideRealRoot(realRoot, candidateRealPath) {
+  const normRoot = resolve(realRoot);
+  const normCand = resolve(candidateRealPath);
+  const rel = relative(normRoot, normCand);
+  if (!rel) return false;
+  if (rel.startsWith('..') || /^[a-zA-Z]:/.test(rel)) return false;
+  if (process.platform === 'win32') {
+    const rootLow = normRoot.toLowerCase().replace(/[\\/]+$/, '');
+    const candLow = normCand.toLowerCase();
+    return candLow.startsWith(`${rootLow}\\`) || candLow.startsWith(`${rootLow}/`);
+  }
+  return true;
+}
+
+function readRegularFileNoSymlink(deltaRoot, deltaRealRoot, normRel) {
+  const absDelta = resolve(deltaRoot);
+  const absPath = resolve(absDelta, normRel);
+  const relCheck = relative(absDelta, absPath);
+  if (!relCheck || relCheck.startsWith('..') || /^[a-zA-Z]:/.test(relCheck)) {
+    return { status: 'traversal' };
+  }
+  if (hasSymlinkComponentUnder(absDelta, absPath)) {
+    return { status: 'symlink' };
+  }
+  let lst;
+  try {
+    lst = lstatSync(absPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return { status: 'missing' };
+    return { status: 'error', error: err };
+  }
+  if (lst.isSymbolicLink()) return { status: 'symlink' };
+  if (!lst.isFile()) return { status: 'non_regular' };
+
+  const openFlags = fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0);
+  let fd = -1;
+  try {
+    fd = openSync(absPath, openFlags);
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) return { status: 'non_regular' };
+    const realFile = realpathSync(absPath);
+    if (!isInsideRealRoot(deltaRealRoot, realFile)) return { status: 'symlink' };
+    const buf = readFileSync(fd);
+    return { status: 'ok', buf, sha256: createHash('sha256').update(buf).digest('hex') };
+  } catch (err) {
+    if (err?.code === 'ELOOP') return { status: 'symlink' };
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return { status: 'missing' };
+    return { status: 'error', error: err };
+  } finally {
+    if (fd >= 0) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
 }
 
 function hasSymlinkComponentUnder(baseDir, targetPath) {
@@ -187,6 +252,19 @@ export async function applyPartialChangesToStand({
   }
 
   const patchPath = buildDir ? join(buildDir, 'changes.patch') : '';
+  if (patchPath) {
+    let patchIsSym = false;
+    try { patchIsSym = lstatSync(patchPath).isSymbolicLink(); } catch { patchIsSym = false; }
+    if (patchIsSym) {
+      return {
+        ok: false,
+        code: 'SNAPSHOT_SYMLINK_FORBIDDEN',
+        standId: stand.id,
+        symlinks: ['changes.patch'],
+        error: 'Файл changes.patch в пакете сборки является символической ссылкой. Загрузка отменена.',
+      };
+    }
+  }
   const changesPatch = patchPath && existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : '';
   const safety = inspectPartialApplySafety({ changedFiles, changesPatch, repoDir });
   if (!safety.safe) {
@@ -195,36 +273,54 @@ export async function applyPartialChangesToStand({
 
   const scopes = detectChangedScopes(repoDir, changedFiles);
   const deltaRoot = join(buildDir, 'artifact', 'xml-delta');
+  // 0. Reject any symlink on deltaRoot (including dangling symlinks on artifact/ or xml-delta/) BEFORE any snapshot read!
+  let deltaSelfSym = false;
+  try { deltaSelfSym = lstatSync(deltaRoot).isSymbolicLink(); } catch { deltaSelfSym = false; }
+  if (deltaSelfSym || (buildDir && hasSymlinkComponentUnder(buildDir, deltaRoot))) {
+    return {
+      ok: false,
+      code: 'SNAPSHOT_SYMLINK_FORBIDDEN',
+      standId: stand.id,
+      symlinks: ['artifact/xml-delta'],
+      error: 'Каталог снимка artifact/xml-delta содержит символическую ссылку. Загрузка отменена ради целостности снимка.',
+    };
+  }
   if (!existsSync(deltaRoot)) {
     return { ok: false, code: 'DELTA_DIR_MISSING', error: `В пакете сборки отсутствует каталог ${deltaRoot}.` };
+  }
+  // 1. Walk deltaRoot FIRST and reject any symlink or non-regular entry BEFORE reading ANY file inside deltaRoot.
+  const diskWalk = collectFilesRecursive(deltaRoot);
+  if (diskWalk.symlinks.length > 0) {
+    return {
+      ok: false,
+      code: 'SNAPSHOT_SYMLINK_FORBIDDEN',
+      standId: stand.id,
+      symlinks: diskWalk.symlinks.slice(0, 10),
+      error: `В снимке xml-delta/ обнаружены символические ссылки (${diskWalk.symlinks.slice(0, 3).join(', ')}). Загрузка отменена ради целостности снимка.`,
+    };
+  }
+  if (diskWalk.nonRegular.length > 0) {
+    return {
+      ok: false,
+      code: 'SNAPSHOT_HASH_MISMATCH',
+      standId: stand.id,
+      mismatchedFiles: diskWalk.nonRegular.slice(0, 10).map((f) => ({ file: f, expected: 'regular-file', actual: 'non-regular' })),
+      error: `В снимке xml-delta/ обнаружены нестандартные файловые записи (${diskWalk.nonRegular.slice(0, 3).join(', ')}). Загрузка отменена.`,
+    };
   }
 
   const confirmedFullSnapshots = Array.isArray(manifest?.fullExtensionSnapshots)
     ? new Set(manifest.fullExtensionSnapshots.map(String))
     : new Set();
-  const resolvedExtSnapshots = [];
   for (const ext of scopes.extensions) {
-    const directSnap = join(deltaRoot, 'extensions', ext.dirName);
-    const nestedSnap = join(directSnap, 'src');
-    const snapshotExtDir = existsSync(join(directSnap, 'Configuration.xml'))
-      ? directSnap
-      : (existsSync(join(nestedSnap, 'Configuration.xml')) ? nestedSnap : '');
-    const isConfirmed = confirmedFullSnapshots.has(ext.dirName);
-    if (!snapshotExtDir || !isConfirmed) {
+    if (!confirmedFullSnapshots.has(ext.dirName)) {
       return {
         ok: false,
         code: 'EXT_SNAPSHOT_MISSING',
         standId: stand.id,
-        error: `В снимке сборки отсутствует подтверждённый полный каталог расширения «${ext.name}» (${directSnap}). Пересоберите пакет через onec_git_build(operation="build").`,
+        error: `В снимке сборки отсутствует подтверждённый полный каталог расширения «${ext.name}» (${join(deltaRoot, 'extensions', ext.dirName)}). Пересоберите пакет через onec_git_build(operation="build").`,
       };
     }
-    let snapExtName = ext.name;
-    try {
-      const cfgXml = readFileSync(join(snapshotExtDir, 'Configuration.xml'), 'utf8');
-      const nm = cfgXml.match(/<Name>([^<]+)<\/Name>/);
-      if (nm?.[1]?.trim()) snapExtName = nm[1].trim();
-    } catch { /* fallback to ext.name */ }
-    resolvedExtSnapshots.push({ ...ext, name: snapExtName, snapshotExtDir });
   }
 
   const fileHashes = manifest?.fileHashes && typeof manifest.fileHashes === 'object' && !Array.isArray(manifest.fileHashes)
@@ -241,67 +337,72 @@ export async function applyPartialChangesToStand({
     };
   }
 
+  const deltaRealRoot = realpathSync(deltaRoot);
   const missingSnapshotFiles = [];
   const mismatchedSnapshotFiles = [];
+  const detectedSymlinks = [];
   const verifiedPaths = new Set();
+  const verifiedBytes = new Map();
 
   const verifySnapshotFile = (relUnderDelta) => {
     const normRel = String(relUnderDelta || '').replace(/\\/g, '/').replace(/^\/+/, '');
     if (!normRel || verifiedPaths.has(normRel)) return;
     verifiedPaths.add(normRel);
-    const absPath = join(deltaRoot, normRel);
-    if (!existsSync(absPath)) {
+    const readRes = readRegularFileNoSymlink(deltaRoot, deltaRealRoot, normRel);
+    if (readRes.status === 'symlink') {
+      detectedSymlinks.push(normRel);
+      return;
+    }
+    if (readRes.status === 'traversal' || readRes.status === 'non_regular') {
+      mismatchedSnapshotFiles.push({ file: normRel, expected: 'regular-file-inside-delta', actual: readRes.status });
+      return;
+    }
+    if (readRes.status === 'missing') {
       missingSnapshotFiles.push(normRel);
       return;
     }
-    const expected = typeof fileHashes[normRel] === 'string' ? fileHashes[normRel].trim().toLowerCase() : '';
-    const actual = sha256FileSync(absPath);
-    if (!expected || actual !== expected) {
-      mismatchedSnapshotFiles.push({ file: normRel, expected: expected || 'missing-in-manifest', actual });
+    if (readRes.status !== 'ok') {
+      mismatchedSnapshotFiles.push({ file: normRel, expected: 'readable-file', actual: String(readRes.error?.code || 'read-error') });
+      return;
     }
+    const expected = typeof fileHashes[normRel] === 'string' ? fileHashes[normRel].trim().toLowerCase() : '';
+    if (!expected || readRes.sha256 !== expected) {
+      mismatchedSnapshotFiles.push({ file: normRel, expected: expected || 'missing-in-manifest', actual: readRes.sha256 });
+      return;
+    }
+    verifiedBytes.set(normRel, readRes.buf);
   };
 
-  // 1. Manifest -> Disk: every file recorded in manifest.fileHashes (including all unchanged files of full extension snapshots) MUST exist and match SHA-256.
+  // 2. Manifest -> Disk: every file recorded in manifest.fileHashes (including all unchanged files of full extension snapshots) MUST exist as a regular file and match SHA-256.
   for (const relKey of hashKeys) {
     verifySnapshotFile(relKey);
   }
-  // 2. Scope -> Manifest/Disk: every changed mainConfig and extension file MUST exist and be covered by manifest.fileHashes.
+  // 3. Scope -> Manifest/Disk: every changed mainConfig and extension file MUST exist and be covered by manifest.fileHashes.
   if (scopes.mainConfig && scopes.mainConfig.files.length > 0) {
     for (const f of scopes.mainConfig.files) {
       verifySnapshotFile(f);
     }
   }
-  for (const ext of resolvedExtSnapshots) {
+  for (const ext of scopes.extensions) {
     for (const f of ext.files || []) {
       verifySnapshotFile(f);
     }
   }
-  // 3. Disk -> Manifest: enumerate EVERY entry inside deltaRoot (mainConfig + extensions + root), rejecting symlinks and unexpected/injected files.
-  const diskWalk = collectFilesRecursive(deltaRoot);
-  if (diskWalk.symlinks.length > 0) {
+  // 4. Disk -> Manifest: every regular file inside deltaRoot MUST be covered by manifest.fileHashes (reject unexpected/injected files).
+  for (const relOnDisk of diskWalk.files) {
+    verifySnapshotFile(relOnDisk);
+  }
+
+  if (detectedSymlinks.length > 0) {
     return {
       ok: false,
       code: 'SNAPSHOT_SYMLINK_FORBIDDEN',
       standId: stand.id,
-      symlinks: diskWalk.symlinks.slice(0, 10),
-      error: `В снимке xml-delta/ обнаружены символические ссылки (${diskWalk.symlinks.slice(0, 3).join(', ')}). Загрузка отменена ради целостности снимка.`,
+      symlinks: detectedSymlinks.slice(0, 10),
+      error: `В снимке xml-delta/ обнаружены символические ссылки (${detectedSymlinks.slice(0, 3).join(', ')}). Загрузка отменена ради целостности снимка.`,
     };
   }
-  for (const ext of resolvedExtSnapshots) {
-    if (hasSymlinkComponentUnder(deltaRoot, ext.snapshotExtDir)) {
-      return {
-        ok: false,
-        code: 'SNAPSHOT_SYMLINK_FORBIDDEN',
-        standId: stand.id,
-        symlinks: [relative(deltaRoot, ext.snapshotExtDir).replace(/\\/g, '/')],
-        error: `Каталог расширения «${ext.name}» в снимке xml-delta/ содержит символическую ссылку. Загрузка отменена.`,
-      };
-    }
-  }
-  for (const relOnDisk of diskWalk.files) {
-    verifySnapshotFile(relOnDisk);
-  }
-  // 4. Mandatory aggregate xmlDeltaSha256 verification.
+  // 5. Mandatory aggregate xmlDeltaSha256 verification.
   if (missingSnapshotFiles.length === 0 && mismatchedSnapshotFiles.length === 0) {
     const digestLines = hashKeys.map((k) => `${k}\0${String(fileHashes[k]).trim().toLowerCase()}\n`).join('');
     const computedAgg = createHash('sha256').update(digestLines, 'utf8').digest('hex');
@@ -328,6 +429,34 @@ export async function applyPartialChangesToStand({
     };
   }
 
+  // 6. Resolve extension metadata exclusively from the verified in-memory Buffers (zero re-reads from deltaRoot).
+  const resolvedExtSnapshots = [];
+  for (const ext of scopes.extensions) {
+    const directCfgRel = `extensions/${ext.dirName}/Configuration.xml`;
+    const nestedCfgRel = `extensions/${ext.dirName}/src/Configuration.xml`;
+    const cfgRel = verifiedBytes.has(directCfgRel)
+      ? directCfgRel
+      : (verifiedBytes.has(nestedCfgRel) ? nestedCfgRel : '');
+    if (!cfgRel) {
+      return {
+        ok: false,
+        code: 'EXT_SNAPSHOT_MISSING',
+        standId: stand.id,
+        error: `В снимке сборки отсутствует подтверждённый полный каталог расширения «${ext.name}» (${join(deltaRoot, 'extensions', ext.dirName)}). Пересоберите пакет через onec_git_build(operation="build").`,
+      };
+    }
+    const extRelDir = cfgRel === directCfgRel
+      ? `extensions/${ext.dirName}`
+      : `extensions/${ext.dirName}/src`;
+    let snapExtName = ext.name;
+    try {
+      const cfgXml = verifiedBytes.get(cfgRel).toString('utf8');
+      const nm = cfgXml.match(/<Name>([^<]+)<\/Name>/);
+      if (nm?.[1]?.trim()) snapExtName = nm[1].trim();
+    } catch { /* fallback to ext.name */ }
+    resolvedExtSnapshots.push({ ...ext, name: snapExtName, extRelDir });
+  }
+
   const doUpdateDb = updateDb !== false;
   const connArgs = buildConnectionArgs(stand, { password });
   const timeoutMs = Math.max(60, Number(timeoutSec) || 900) * 1000;
@@ -339,9 +468,17 @@ export async function applyPartialChangesToStand({
     let loadedFilesCount = 0;
 
     try {
+      // Materialize verified in-memory snapshot bytes into an isolated temp directory (eliminates post-verify TOCTOU on deltaRoot).
+      const verifiedDeltaRoot = join(workTmp, 'verified-delta');
+      for (const [relPath, buf] of verifiedBytes.entries()) {
+        const dest = join(verifiedDeltaRoot, ...relPath.split('/'));
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(dest, buf);
+      }
+
       if (scopes.mainConfig && scopes.mainConfig.files.length > 0) {
         const hasSrcPrefix = scopes.mainConfig.files.every((f) => /^src\//i.test(f));
-        const deltaSrcDir = hasSrcPrefix ? join(deltaRoot, 'src') : deltaRoot;
+        const deltaSrcDir = hasSrcPrefix ? join(verifiedDeltaRoot, 'src') : verifiedDeltaRoot;
         const relFiles = scopes.mainConfig.files
           .map((f) => (hasSrcPrefix ? f.slice(4) : f));
 
@@ -391,7 +528,7 @@ export async function applyPartialChangesToStand({
       }
 
       for (const ext of resolvedExtSnapshots) {
-        const snapshotExtDir = ext.snapshotExtDir;
+        const snapshotExtDir = join(verifiedDeltaRoot, ...ext.extRelDir.split('/'));
         const logFile = join(workTmp, `load-ext-${ext.dirName}.log`);
         const args = [
           'DESIGNER',
