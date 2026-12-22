@@ -19,7 +19,14 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { extractGitHeadFiles } from './git-head-reader.js';
 import { checkDiskHeadroom, classify1cOperationError } from './sandbox-hardening.js';
+import {
+  listGitHeadTree,
+  materializeTreeOverlay,
+  readGitHeadBuffer,
+  resolveFallbackRepoDir,
+} from './stub-cf-builder.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -145,16 +152,16 @@ function sha256Text(text) {
   return createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
 }
 
-async function runGit(repoDir, args, { gitRunner, timeoutMs = 120_000 } = {}) {
+async function runGit(repoDir, args, { gitRunner, timeoutMs = 120_000, env = null } = {}) {
   if (typeof gitRunner === 'function') {
-    return gitRunner(repoDir, args, { timeoutMs });
+    return gitRunner(repoDir, args, env ? { timeoutMs, env } : { timeoutMs });
   }
   try {
     const { stdout, stderr } = await execFileAsync('git', ['-c', 'core.quotepath=false', '-C', repoDir, ...args], {
       timeout: timeoutMs,
       windowsHide: true,
       maxBuffer: 32 * 1024 * 1024,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...(env || {}) },
     });
     return { ok: true, stdout: String(stdout || ''), stderr: String(stderr || '') };
   } catch (err) {
@@ -208,7 +215,9 @@ function parsePorcelainStatus(stdout) {
       const code = entry.slice(0, 2);
       const filePath = entry.slice(3);
       if (code.includes('R') || code.includes('C')) {
+        const origPath = tokens[i + 1] || '';
         i += 1;
+        if (code.includes('R') && origPath) deleted.push(origPath);
       }
       if (!filePath) continue;
       if (code === '??') untracked.push(filePath);
@@ -327,6 +336,17 @@ export function detectIncompleteClone(repoDir) {
   return '';
 }
 
+async function safeResolveAuthEnv(resolveAuthEnv, url) {
+  // Send auth headers strictly over HTTPS (never plaintext http://).
+  if (typeof resolveAuthEnv !== 'function' || !/^https:\/\//i.test(String(url || ''))) return null;
+  try {
+    const env = await resolveAuthEnv(String(url));
+    return env && typeof env === 'object' && Object.keys(env).length ? env : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Clone a remote Git repository (preferring blobless partial clone, never `--depth 1`)
  * or safely fast-forward an existing clone (`git pull --ff-only`).
@@ -337,6 +357,7 @@ export async function cloneOrSyncGitBuildRepo({
   branch = '',
   strategy = 'ff_only',
   gitRunner,
+  resolveAuthEnv = null,
   now = Date.now(),
 } = {}) {
   const cleanUrl = String(remoteUrl || '').trim();
@@ -361,7 +382,7 @@ export async function cloneOrSyncGitBuildRepo({
         error: `Каталог ${absRepo} — незавершённый git clone (${incomplete}). Удалите папку ${absRepo} и повторите onec_git_build(operation="clone").`,
       };
     }
-    const pulled = await pullGitBuildSource({ repoDir: absRepo, strategy, gitRunner, now });
+    const pulled = await pullGitBuildSource({ repoDir: absRepo, strategy, gitRunner, resolveAuthEnv, now });
     return { ...pulled, action: 'pulled', repoDir: absRepo, remoteUrl: cleanUrl };
   }
 
@@ -389,19 +410,20 @@ export async function cloneOrSyncGitBuildRepo({
   }
 
   mkdirSync(dirname(absRepo), { recursive: true });
+  const authEnv = await safeResolveAuthEnv(resolveAuthEnv, cleanUrl);
   const runCloneAttempt = async (extraFlags = []) => {
     const cloneArgs = ['clone', ...extraFlags];
     if (cleanBranch) cloneArgs.push('--branch', cleanBranch);
     cloneArgs.push(cleanUrl, absRepo);
     if (typeof gitRunner === 'function') {
-      return gitRunner(dirname(absRepo), cloneArgs, { timeoutMs: 600_000 });
+      return gitRunner(dirname(absRepo), cloneArgs, authEnv ? { timeoutMs: 600_000, env: authEnv } : { timeoutMs: 600_000 });
     }
     try {
       const { stdout, stderr } = await execFileAsync('git', ['-c', 'core.quotepath=false', ...cloneArgs], {
         timeout: 600_000,
         windowsHide: true,
         maxBuffer: 32 * 1024 * 1024,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...(authEnv || {}) },
       });
       return { ok: true, stdout: String(stdout || ''), stderr: String(stderr || '') };
     } catch (err) {
@@ -409,7 +431,7 @@ export async function cloneOrSyncGitBuildRepo({
         ok: false,
         code: err?.code,
         stdout: String(err?.stdout || ''),
-        stderr: String(err?.stderr || err?.message || err),
+        stderr: defaultRedact(String(err?.stderr || err?.message || err)),
       };
     }
   };
@@ -603,6 +625,7 @@ export async function pullGitBuildSource({
   repoDir,
   strategy = 'ff_only',
   gitRunner,
+  resolveAuthEnv = null,
   now = Date.now(),
 } = {}) {
   const absRepo = String(repoDir || '').trim() ? resolve(String(repoDir).trim()) : '';
@@ -620,7 +643,13 @@ export async function pullGitBuildSource({
   }
   const dirty = parsePorcelainStatus(statusRes.stdout);
 
-  const fetchRes = await runGit(absRepo, ['fetch', '--prune', 'origin'], { gitRunner });
+  let authEnv = null;
+  if (typeof resolveAuthEnv === 'function') {
+    const originRes = await runGit(absRepo, ['remote', 'get-url', 'origin'], { gitRunner });
+    authEnv = await safeResolveAuthEnv(resolveAuthEnv, originRes.ok ? originRes.stdout.trim() : '');
+  }
+  const remoteEnv = authEnv ? { env: authEnv, timeoutMs: 600_000 } : {};
+  const fetchRes = await runGit(absRepo, ['fetch', '--prune', 'origin'], { gitRunner, ...remoteEnv });
   if (!fetchRes.ok) {
     return {
       ok: false,
@@ -657,7 +686,7 @@ export async function pullGitBuildSource({
     };
   }
 
-  const pullRes = await runGit(absRepo, ['pull', '--ff-only'], { gitRunner });
+  const pullRes = await runGit(absRepo, ['pull', '--ff-only'], { gitRunner, ...remoteEnv });
   if (!pullRes.ok) {
     return {
       ok: false,
@@ -769,11 +798,178 @@ function repoPathCompareKey(relPath) {
 }
 
 /**
+ * Parses JSON text after safely stripping a leading UTF-8 BOM (`\uFEFF`).
+ */
+export function parseJsonStripBom(raw) {
+  if (typeof raw !== 'string') {
+    throw new SyntaxError('JSON input must be a string');
+  }
+  return JSON.parse(raw.replace(/^\uFEFF/, ''));
+}
+
+/**
+ * Validates `manifest.json` structure before consumption (prevents raw TypeError on dirty inputs).
+ */
+export function validateGitBuildManifest(manifest) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return { ok: false, code: 'INVALID_MANIFEST', error: 'Манифест сборки повреждён (ожидался JSON-объект).' };
+  }
+  if (manifest.schemaVersion !== undefined) {
+    if (typeof manifest.schemaVersion !== 'number' || !Number.isInteger(manifest.schemaVersion) || manifest.schemaVersion < 1) {
+      return { ok: false, code: 'INVALID_MANIFEST', error: 'Поле manifest.schemaVersion должно быть целым числом >= 1.' };
+    }
+  }
+  if (manifest.changedFiles !== undefined) {
+    if (!Array.isArray(manifest.changedFiles) || manifest.changedFiles.some((f) => typeof f !== 'string')) {
+      return { ok: false, code: 'INVALID_MANIFEST', error: 'Поле manifest.changedFiles должно быть массивом строк.' };
+    }
+    for (const rel of manifest.changedFiles) {
+      const norm = rel.replace(/\\/g, '/');
+      if (rel.includes('\0') || isAbsolute(rel) || /^[A-Za-z]:/.test(rel) || norm.split('/').includes('..')) {
+        return { ok: false, code: 'INVALID_MANIFEST', error: `Небезопасный путь в manifest.changedFiles: "${rel.slice(0, 120)}".` };
+      }
+    }
+  }
+  if (manifest.deletedFiles !== undefined) {
+    if (!Array.isArray(manifest.deletedFiles) || manifest.deletedFiles.some((f) => typeof f !== 'string')) {
+      return { ok: false, code: 'INVALID_MANIFEST', error: 'Поле manifest.deletedFiles должно быть массивом строк.' };
+    }
+    for (const rel of manifest.deletedFiles) {
+      const norm = rel.replace(/\\/g, '/');
+      if (rel.includes('\0') || isAbsolute(rel) || /^[A-Za-z]:/.test(rel) || norm.split('/').includes('..')) {
+        return { ok: false, code: 'INVALID_MANIFEST', error: `Небезопасный путь в manifest.deletedFiles: "${rel.slice(0, 120)}".` };
+      }
+    }
+  }
+  if (manifest.fullExtensionSnapshots !== undefined) {
+    if (!Array.isArray(manifest.fullExtensionSnapshots) || manifest.fullExtensionSnapshots.some((f) => typeof f !== 'string')) {
+      return { ok: false, code: 'INVALID_MANIFEST', error: 'Поле manifest.fullExtensionSnapshots должно быть массивом строк.' };
+    }
+  }
+  if (manifest.source !== undefined && manifest.source !== null) {
+    if (typeof manifest.source !== 'object' || Array.isArray(manifest.source)) {
+      return { ok: false, code: 'INVALID_MANIFEST', error: 'Поле manifest.source должно быть объектом.' };
+    }
+    if (manifest.source.repoDir !== undefined && typeof manifest.source.repoDir !== 'string') {
+      return { ok: false, code: 'INVALID_MANIFEST', error: 'Поле manifest.source.repoDir должно быть строкой.' };
+    }
+  }
+  if (manifest.createdAt !== undefined && typeof manifest.createdAt !== 'string') {
+    return { ok: false, code: 'INVALID_MANIFEST', error: 'Поле manifest.createdAt должно быть строкой.' };
+  }
+  if (manifest.checksSummary !== undefined && manifest.checksSummary !== null) {
+    if (typeof manifest.checksSummary !== 'object' || Array.isArray(manifest.checksSummary)) {
+      return { ok: false, code: 'INVALID_MANIFEST', error: 'Поле manifest.checksSummary должно быть объектом.' };
+    }
+    for (const k of ['total', 'passed', 'failed', 'unverified', 'skipped']) {
+      const v = manifest.checksSummary[k];
+      if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v))) {
+        return { ok: false, code: 'INVALID_MANIFEST', error: `Поле manifest.checksSummary.${k} должно быть конечным числом.` };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * 1C service dump files that MUST NEVER be passed to `/LoadConfigFromFiles -listFile`.
+ */
+export function isServiceDumpFile(relPath) {
+  const norm = safeStr(relPath).replace(/\\/g, '/').trim();
+  return /(?:^|\/)ConfigDumpInfo\.xml$/i.test(norm);
+}
+
+function collectRelFilesUnderDir(rootDir, relSubDir, out) {
+  const absSub = join(rootDir, relSubDir);
+  if (!existsSync(absSub)) return;
+  let st;
+  try { st = statSync(absSub); } catch { return; }
+  if (!st.isDirectory()) return;
+  for (const ent of readdirSync(absSub, { withFileTypes: true })) {
+    const childRel = `${relSubDir}/${ent.name}`;
+    if (ent.isDirectory()) {
+      collectRelFilesUnderDir(rootDir, childRel, out);
+    } else if (ent.isFile()) {
+      out.push(childRel);
+    }
+  }
+}
+
+/**
+ * For any 1C form path (`.../Forms/<FormName>.xml`, `.../Forms/<FormName>/...`,
+ * `.../CommonForms/<FormName>.xml`, `.../CommonForms/<FormName>/...`), expands all existing
+ * companion files of that form (`<Form>.xml`, `Ext/Form.xml`, `Ext/Form/Module.bsl`, `Help`, etc.)
+ * so partial 1C XML loads never clear the form module.
+ */
+export function expandFormBundleRelPaths(relFiles = [], searchRoots = [], { deletedFiles = [], gitRepoDir = '' } = {}) {
+  const roots = (Array.isArray(searchRoots) ? searchRoots : [searchRoots])
+    .map((r) => safeStr(r).trim())
+    .filter((r) => Boolean(r) && existsSync(r));
+  const cleanGitRepo = safeStr(gitRepoDir).trim();
+  const deletedKeys = new Set(
+    (Array.isArray(deletedFiles) ? deletedFiles : [])
+      .filter((f) => typeof f === 'string')
+      .map((f) => repoPathCompareKey(f))
+      .filter(Boolean),
+  );
+  const byKey = new Map();
+  const addPath = (p) => {
+    const norm = safeStr(p).replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!norm) return;
+    const key = repoPathCompareKey(norm);
+    if (deletedKeys.has(key)) return;
+    if (!byKey.has(key)) byKey.set(key, norm);
+  };
+
+  const formPrefixes = new Set();
+  for (const raw of Array.isArray(relFiles) ? relFiles : []) {
+    const norm = safeStr(raw).replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!norm) continue;
+    addPath(norm);
+    const m = norm.match(/^(.*\/)?(Forms|CommonForms)\/([^/]+?)(?:\.xml|\/.*)$/i);
+    if (m) {
+      const basePrefix = `${m[1] || ''}${m[2]}/${m[3]}`;
+      formPrefixes.add(basePrefix);
+    }
+  }
+
+  for (const basePrefix of formPrefixes) {
+    const descriptorRel = `${basePrefix}.xml`;
+    for (const root of roots) {
+      const absDesc = join(root, descriptorRel);
+      if (existsSync(absDesc)) {
+        try {
+          if (statSync(absDesc).isFile()) addPath(descriptorRel);
+        } catch { /* ignore */ }
+      }
+      const discovered = [];
+      collectRelFilesUnderDir(root, basePrefix, discovered);
+      for (const f of discovered) addPath(f);
+    }
+    if (cleanGitRepo && existsSync(cleanGitRepo)) {
+      const headTree = listGitHeadTree(cleanGitRepo, basePrefix);
+      if (headTree === null) {
+        throw new Error(`Не удалось получить состав формы "${basePrefix}" из git HEAD (${cleanGitRepo}).`);
+      }
+      if (readGitHeadBuffer(cleanGitRepo, descriptorRel) !== null) {
+        addPath(descriptorRel);
+      }
+      for (const gp of headTree) {
+        addPath(gp);
+      }
+    }
+  }
+
+  return [...byKey.values()].sort();
+}
+
+/**
  * Package a reproducible delivery build in `<buildRoot>/<taskId>/<YYYYMMDD>-<shortSha>-<seq>/`.
  */
 export async function packageGitBuildArtifact({
   taskId,
   repoDir,
+  fallbackRepoDir = '',
   buildRoot,
   baseRef = '',
   artifactKind = 'patch_xml',
@@ -863,7 +1059,7 @@ export async function packageGitBuildArtifact({
     try {
       writeFileSync(recoverLock, String(process.pid), { flag: 'wx' });
       try {
-        const meta = JSON.parse(readFileSync(lockFile, 'utf8'));
+        const meta = parseJsonStripBom(readFileSync(lockFile, 'utf8'));
         if (!isPidAlive(meta?.pid)) {
           rmSync(lockFile, { force: true });
           writeFileSync(lockFile, lockPayload, { flag: 'wx' });
@@ -885,14 +1081,14 @@ export async function packageGitBuildArtifact({
   try {
     const cleanBaseRef = String(baseRef || '').trim();
     const diffTarget = cleanBaseRef && cleanBaseRef !== 'HEAD' ? cleanBaseRef : 'HEAD';
-    const [shaRes, dateRes, branchRes, statusRes, diffRes, committedNamesRes] = await Promise.all([
+    const [shaRes, dateRes, branchRes, statusRes, diffRes, committedStatusRes] = await Promise.all([
       runGit(absRepo, ['rev-parse', 'HEAD'], { gitRunner }),
       runGit(absRepo, ['log', '-1', '--format=%cI'], { gitRunner }),
       runGit(absRepo, ['rev-parse', '--abbrev-ref', 'HEAD'], { gitRunner }),
       runGit(absRepo, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], { gitRunner }),
       runGit(absRepo, ['diff', diffTarget], { gitRunner }),
       diffTarget !== 'HEAD'
-        ? runGit(absRepo, ['diff', '--name-only', '-z', `${diffTarget}...HEAD`], { gitRunner })
+        ? runGit(absRepo, ['diff', '--name-status', '-z', `${diffTarget}...HEAD`], { gitRunner })
         : Promise.resolve({ ok: true, stdout: '' }),
     ]);
 
@@ -912,12 +1108,12 @@ export async function packageGitBuildArtifact({
         error: `git diff ${diffTarget} завершился с ошибкой: ${cls.firstLine || String(diffRes.stderr || '').slice(0, 300)}`,
       };
     }
-    if (!committedNamesRes.ok) {
-      const cls = classify1cOperationError(committedNamesRes.stderr);
+    if (!committedStatusRes.ok) {
+      const cls = classify1cOperationError(committedStatusRes.stderr);
       return {
         ok: false,
         code: 'GIT_DIFF_FAILED',
-        error: `git diff --name-only ${diffTarget}...HEAD завершился с ошибкой: ${cls.firstLine || String(committedNamesRes.stderr || '').slice(0, 300)}`,
+        error: `git diff --name-status ${diffTarget}...HEAD завершился с ошибкой: ${cls.firstLine || String(committedStatusRes.stderr || '').slice(0, 300)}`,
       };
     }
     if (!shaRes.ok) {
@@ -935,11 +1131,33 @@ export async function packageGitBuildArtifact({
     const branch = branchRes.ok ? branchRes.stdout.trim() : '';
     const porcelain = parsePorcelainStatus(statusRes.stdout);
     const diffText = diffRes.stdout;
-    const committedFiles = committedNamesRes.stdout
-      ? committedNamesRes.stdout.split('\0').filter(Boolean)
-      : [];
+    const committedFiles = [];
+    const committedDeleted = [];
+    if (committedStatusRes.stdout) {
+      const tokens = committedStatusRes.stdout.split('\0');
+      for (let i = 0; i < tokens.length; i += 1) {
+        const status = tokens[i];
+        if (!status) continue;
+        if (/^[RC]/.test(status)) {
+          const oldPath = tokens[i + 1] || '';
+          const newPath = tokens[i + 2] || '';
+          i += 2;
+          if (status.startsWith('R') && oldPath) committedDeleted.push(oldPath);
+          if (newPath) committedFiles.push(newPath);
+        } else {
+          const filePath = tokens[i + 1] || '';
+          i += 1;
+          if (!filePath) continue;
+          if (status === 'D') committedDeleted.push(filePath);
+          else committedFiles.push(filePath);
+        }
+      }
+    }
 
-    const changedFiles = [...new Set([...committedFiles, ...porcelain.modified, ...porcelain.untracked, ...porcelain.deleted])].sort();
+    const allDeletedFiles = [...new Set([...committedDeleted, ...porcelain.deleted])]
+      .filter((relPath) => !existsSync(join(absRepo, relPath)))
+      .sort();
+    const changedFiles = [...new Set([...committedFiles, ...committedDeleted, ...porcelain.modified, ...porcelain.untracked, ...porcelain.deleted])].sort();
     const uncommittedFiles = [...new Set([...porcelain.modified, ...porcelain.untracked, ...porcelain.deleted])].sort();
     const filesToCopy = [...new Set([...committedFiles, ...porcelain.modified, ...porcelain.untracked])].sort();
     const changedBslFiles = changedFiles.filter((f) => /\.bsl$/i.test(String(f || '')));
@@ -1007,6 +1225,14 @@ export async function packageGitBuildArtifact({
     writeFileSync(patchPath, patchContent, 'utf8');
     const patchSha256 = sha256Text(patchContent);
 
+    const resolvedFallbackRepo = resolveFallbackRepoDir(absRepo, fallbackRepoDir);
+    const gitReadFailed = (err) => ({
+      ok: false,
+      code: 'GIT_READ_FAILED',
+      buildDir,
+      error: `Не удалось прочитать исходники из Git (${absRepo}): ${String(err?.message || err).slice(0, 400)}`,
+    });
+
     let artifactPath = '';
     let artifactSha256 = '';
     let xmlDeltaSha256 = '';
@@ -1020,24 +1246,76 @@ export async function packageGitBuildArtifact({
     } else {
       const deltaDir = join(artifactDir, 'xml-delta');
       mkdirSync(deltaDir, { recursive: true });
+      // Include complete form bundles (descriptor, Ext/Form.xml, Module.bsl, etc.) so partial apply never clears form modules.
+      let expandedFilesToCopy;
+      try {
+        expandedFilesToCopy = expandFormBundleRelPaths(
+          filesToCopy,
+          [absRepo, resolvedFallbackRepo].filter(Boolean),
+          { deletedFiles: allDeletedFiles, gitRepoDir: absRepo },
+        );
+      } catch (err) {
+        return gitReadFailed(err);
+      }
       const touchedExtDirs = new Set();
-      for (const relFile of filesToCopy) {
+      for (const relFile of allDeletedFiles) {
         const extMatch = String(relFile).replace(/\\/g, '/').match(/^extensions\/([^/]+)\//i);
         if (extMatch) touchedExtDirs.add(extMatch[1]);
-        const srcFile = join(absRepo, relFile);
-        if (!existsSync(srcFile) || statSync(srcFile).isDirectory()) continue;
+      }
+      const fromHead = [];
+      for (const relFile of expandedFilesToCopy) {
+        const extMatch = String(relFile).replace(/\\/g, '/').match(/^extensions\/([^/]+)\//i);
+        if (extMatch) touchedExtDirs.add(extMatch[1]);
         const dstFile = join(deltaDir, relFile);
-        mkdirSync(dirname(dstFile), { recursive: true });
-        copyFileSync(srcFile, dstFile);
+        const srcFile = join(absRepo, relFile);
+        if (existsSync(srcFile)) {
+          if (statSync(srcFile).isDirectory()) continue;
+          mkdirSync(dirname(dstFile), { recursive: true });
+          copyFileSync(srcFile, dstFile);
+          continue;
+        }
+        if (resolvedFallbackRepo) {
+          const fbFile = join(resolvedFallbackRepo, relFile);
+          if (existsSync(fbFile) && !statSync(fbFile).isDirectory()) {
+            mkdirSync(dirname(dstFile), { recursive: true });
+            copyFileSync(fbFile, dstFile);
+            continue;
+          }
+        }
+        fromHead.push({ gitPath: relFile, dst: dstFile });
+      }
+      try {
+        await extractGitHeadFiles(absRepo, fromHead);
+      } catch (err) {
+        return gitReadFailed(err);
       }
       for (const extDirName of touchedExtDirs) {
-        const directExtDir = join(absRepo, 'extensions', extDirName);
-        const nestedSrcExtDir = join(directExtDir, 'src');
-        if (existsSync(join(directExtDir, 'Configuration.xml'))) {
-          copyDirRecursiveSafe(directExtDir, join(deltaDir, 'extensions', extDirName));
-          fullExtensionSnapshots.push(extDirName);
-        } else if (existsSync(join(nestedSrcExtDir, 'Configuration.xml'))) {
-          copyDirRecursiveSafe(nestedSrcExtDir, join(deltaDir, 'extensions', extDirName, 'src'));
+        const directRel = `extensions/${extDirName}`;
+        const nestedRel = `extensions/${extDirName}/src`;
+        const hasDirect = existsSync(join(absRepo, directRel, 'Configuration.xml'))
+          || (resolvedFallbackRepo && existsSync(join(resolvedFallbackRepo, directRel, 'Configuration.xml')))
+          || readGitHeadBuffer(absRepo, `${directRel}/Configuration.xml`) !== null;
+        const hasNested = !hasDirect && (
+          existsSync(join(absRepo, nestedRel, 'Configuration.xml'))
+          || (resolvedFallbackRepo && existsSync(join(resolvedFallbackRepo, nestedRel, 'Configuration.xml')))
+          || readGitHeadBuffer(absRepo, `${nestedRel}/Configuration.xml`) !== null
+        );
+        const chosenRel = hasDirect ? directRel : (hasNested ? nestedRel : '');
+        if (!chosenRel) continue;
+        const dstExtDir = join(deltaDir, chosenRel);
+        let mat;
+        try {
+          mat = await materializeTreeOverlay({
+            repoDir: absRepo,
+            relPrefix: chosenRel,
+            dstDir: dstExtDir,
+            fallbackRepoDir: resolvedFallbackRepo,
+            deletedFiles: allDeletedFiles,
+          });
+        } catch (err) {
+          return gitReadFailed(err);
+        }
+        if (mat.complete) {
           fullExtensionSnapshots.push(extDirName);
         }
       }
@@ -1082,7 +1360,9 @@ export async function packageGitBuildArtifact({
       try {
         const binRes = await binaryBuilder({
           repoDir: absRepo,
+          fallbackRepoDir: resolvedFallbackRepo,
           changedFiles,
+          deletedFiles: allDeletedFiles,
           artifactDir,
           buildDir,
           taskId: cleanTaskId,
@@ -1223,6 +1503,7 @@ export async function packageGitBuildArtifact({
       changedFilesCount: changedFiles.length,
       targetFiles: resolvedTargetFiles,
       changedFiles,
+      deletedFiles: allDeletedFiles,
       foreignChangedFiles,
       dirtyWorkspaceWarning,
       changedObjects,
@@ -1313,7 +1594,7 @@ export async function packageGitBuildArtifact({
     };
   } finally {
     try {
-      const meta = JSON.parse(readFileSync(lockFile, 'utf8'));
+      const meta = parseJsonStripBom(readFileSync(lockFile, 'utf8'));
       if (!meta?.ownerToken || meta.ownerToken === lockOwnerToken) {
         rmSync(lockFile, { force: true });
       }
@@ -1347,21 +1628,22 @@ export function listGitBuilds({ buildRoot, taskId = '', limit = 20 } = {}) {
       const manifestPath = join(runDir, 'manifest.json');
       if (!existsSync(manifestPath)) continue;
       try {
-        const m = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        const m = parseJsonStripBom(readFileSync(manifestPath, 'utf8'));
+        if (!validateGitBuildManifest(m).ok) continue;
         out.push({
-          buildId: m.buildId || run.name,
-          taskId: m.taskId || basename(tDir),
-          sequence: m.sequence || 0,
-          createdAt: m.createdAt || '',
-          artifactKind: m.artifactKind || 'patch_xml',
-          artifactPath: m.artifactPath || '',
-          artifactSha256: m.artifactSha256 || '',
-          shortSha: m.source?.shortSha || '',
-          mirrorFreshness: m.source?.mirrorFreshness || 'unknown',
-          changedFilesCount: m.changedFilesCount || 0,
-          changedObjects: Array.isArray(m.changedObjects) ? m.changedObjects : [],
+          buildId: typeof m.buildId === 'string' && m.buildId ? m.buildId : run.name,
+          taskId: typeof m.taskId === 'string' && m.taskId ? m.taskId : basename(tDir),
+          sequence: typeof m.sequence === 'number' && Number.isFinite(m.sequence) ? m.sequence : 0,
+          createdAt: typeof m.createdAt === 'string' ? m.createdAt : '',
+          artifactKind: typeof m.artifactKind === 'string' && m.artifactKind ? m.artifactKind : 'patch_xml',
+          artifactPath: typeof m.artifactPath === 'string' ? m.artifactPath : '',
+          artifactSha256: typeof m.artifactSha256 === 'string' ? m.artifactSha256 : '',
+          shortSha: typeof m.source?.shortSha === 'string' ? m.source.shortSha : '',
+          mirrorFreshness: typeof m.source?.mirrorFreshness === 'string' ? m.source.mirrorFreshness : 'unknown',
+          changedFilesCount: typeof m.changedFilesCount === 'number' && Number.isFinite(m.changedFilesCount) ? m.changedFilesCount : 0,
+          changedObjects: Array.isArray(m.changedObjects) ? m.changedObjects.filter((x) => typeof x === 'string') : [],
           checks: Array.isArray(m.checks) ? m.checks : [],
-          previousBuildId: m.previousBuildId || null,
+          previousBuildId: typeof m.previousBuildId === 'string' ? m.previousBuildId : null,
           buildDir: runDir,
         });
       } catch {
@@ -1370,7 +1652,7 @@ export function listGitBuilds({ buildRoot, taskId = '', limit = 20 } = {}) {
     }
   }
 
-  out.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  out.sort((a, b) => (typeof b.createdAt === 'string' ? b.createdAt : '').localeCompare(typeof a.createdAt === 'string' ? a.createdAt : ''));
   return out.slice(0, cap);
 }
 
@@ -1393,7 +1675,7 @@ export function pruneOldGitBuilds({ buildRoot, maxAgeDays = 14, now = Date.now()
       const mPath = join(runDir, 'manifest.json');
       if (!existsSync(mPath)) continue;
       try {
-        const m = JSON.parse(readFileSync(mPath, 'utf8'));
+        const m = parseJsonStripBom(readFileSync(mPath, 'utf8'));
         if (m?.schemaVersion !== 1 || m?.taskId !== taskEnt.name || m?.buildId !== runEnt.name) continue;
         const st = statSync(runDir);
         if (st.mtimeMs > cutoff) continue;

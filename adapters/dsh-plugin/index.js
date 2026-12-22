@@ -1,10 +1,10 @@
-// Host half for @open-1c-ai/dsh-kit-manager v0.6.0 (zero external npm deps).
+// Host half for @open-1c-ai/dsh-kit-manager v0.6.1 (zero external npm deps).
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
@@ -65,6 +65,9 @@ import { readOfficeOrPdfDocument } from './document-reader.js';
 import { EvidenceLedger, evaluateToolEvidence, writeEvidenceReceiptHtml } from './evidence-receipt.js';
 import { startNativeDshJob } from './native-job.js';
 import { installNetworkWorkspaceAclGuard } from './network-workspace-acl.js';
+import { installMcpSecretRedactor } from './mcp-secret-redactor.js';
+import { createSessionTaskTitler } from './session-task-title.js';
+import { inspectBuildOutput } from './build-output-check.js';
 import { parseExplicitLines, parseBslMethods } from './bsl-change-scope.js';
 import {
   checkGitBuildCrGuard,
@@ -75,12 +78,14 @@ import {
   listGitBuilds,
   normalizeGitBuildConfig,
   packageGitBuildArtifact,
+  parseJsonStripBom,
   prepareGitBuildWorktree,
   pruneOldGitBuilds,
   pullGitBuildSource,
   resolveDefaultBuildRoot,
   resolveDeliveryContext,
   scanLocalGitRepos,
+  validateGitBuildManifest,
 } from './git-build-manager.js';
 import { getPhysicalInfobaseKey } from './infobase-lock.js';
 import {
@@ -93,7 +98,7 @@ import {
 import { applyPartialChangesToStand } from './partial-apply-manager.js';
 import { repairSessionHistories } from './session-history-repair.js';
 import { JobStatusThrottle } from './sandbox-hardening.js';
-import { buildBinaryArtifactsForGitBuild } from './stub-cf-builder.js';
+import { buildBinaryArtifactsForGitBuild, buildExtensionCfe, resolveFallbackRepoDir } from './stub-cf-builder.js';
 import { normalizeVanessaConfig } from './vanessa-defaults.js';
 import { resolveFeaturesDir, runVanessaTests } from './vanessa-runner.js';
 import { findIbcmdNear, runYaxunitTests } from './yaxunit-runner.js';
@@ -117,6 +122,7 @@ import {
   parse1cCheckConfigProblems,
   resolveDefault1cClientConfPath,
   resolvePreferred1cExecutable,
+  resolvePreferredIbcmd,
   selectPreferredPlatformEntry,
   syncUnsafeActionProtectionConfCfg,
   validateUnsafeActionRegex,
@@ -126,7 +132,7 @@ const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_KIT_ROOT = resolve(__dirname, '..', '..');
 
-export const PLUGIN_VERSION = '0.6.0';
+export const PLUGIN_VERSION = '0.6.1';
 export const name = '@open-1c-ai/dsh-kit-manager';
 export const inject = ['webServer'];
 
@@ -3445,6 +3451,13 @@ export function apply(ctx, config = {}) {
     ctx.effect(() => () => networkAclGuard.dispose());
   }
 
+  const mcpSecretRedactor = installMcpSecretRedactor(ctx, {
+    log: (message) => ctx?.logger?.warn?.(message),
+  });
+  if (typeof ctx?.effect === 'function' && typeof mcpSecretRedactor?.dispose === 'function') {
+    ctx.effect(() => () => mcpSecretRedactor.dispose());
+  }
+
   const piiHandle = installPiiGuardMiddleware(ctx, {
     isEnabled: () => Boolean(normalizeGuardsConfig(cachedUi.guards || {}).piiFilterEnabled),
   });
@@ -4148,13 +4161,35 @@ export function apply(ctx, config = {}) {
     ctx.inject(['tools'], (tCtx) => {
       if (!tCtx?.tools?.register) return;
 
+      const sessionTaskTitler = createSessionTaskTitler({
+        getTitleService: () => ctx?.get?.('sessionTitle') || tCtx?.get?.('sessionTitle'),
+        getCurrentTitle: (session) => {
+          const projections = ctx?.sessionProjections || ctx?.get?.('sessionProjections');
+          return projections?.stateOf?.(session, 'title') ?? session?.title ?? '';
+        },
+        logger: ctx?.logger,
+      });
+
       const regTool = (spec) => {
-        const wrappedSpec = typeof spec?.execute === 'function'
+        const readOnly = spec?.readOnlyHint === true;
+        const baseSpec = {
+          ...spec,
+          readOnlyHint: readOnly,
+          annotations: { ...(spec?.annotations || {}), readOnlyHint: readOnly },
+        };
+        const wrappedSpec = typeof baseSpec?.execute === 'function'
           ? {
-              ...spec,
-              execute: async (args, execCtx) => toLosslessJsonValue(await spec.execute(args, execCtx)),
+              ...baseSpec,
+              execute: async (args, execCtx) => {
+                const rawResult = await baseSpec.execute(args, execCtx);
+                const result = toLosslessJsonValue(rawResult);
+                if (baseSpec.name === 'onec_git_build') {
+                  await sessionTaskTitler(baseSpec.name, args, result, execCtx);
+                }
+                return result;
+              },
             }
-          : spec;
+          : baseSpec;
         try {
           const d = tCtx.tools.register(wrappedSpec);
           if (typeof d === 'function') return d;
@@ -4177,6 +4212,7 @@ export function apply(ctx, config = {}) {
       // --- Always-registered base tools ---
       regBaseTool({
         name: 'onec_read_document',
+        readOnlyHint: true,
         description: 'Read .docx, .xlsx, .pptx, .odt, .pdf, or text files offline without Python or Office.',
         inputSchema: {
           type: 'object',
@@ -4196,6 +4232,7 @@ export function apply(ctx, config = {}) {
 
       regBaseTool({
         name: 'onec_kit_help',
+        readOnlyHint: true,
         description: 'Return live zero-secret diagnostics for 1C AI Kit (default section="summary" <= 4 KB).',
         inputSchema: {
           type: 'object',
@@ -4239,6 +4276,7 @@ export function apply(ctx, config = {}) {
       const managedToolSpecs = [
         {
           name: 'onec_check_bsl',
+          readOnlyHint: true,
           description: 'Validate a 1C BSL/query snippet (`code`) or `.bsl`/EPF/ERF/CFE directory (`path`) using local Rust bsl-analyzer with full-config scan guard and UNC support.',
           inputSchema: {
             type: 'object',
@@ -4368,6 +4406,7 @@ export function apply(ctx, config = {}) {
         },
         {
           name: 'onec_check_xml_integrity',
+          readOnlyHint: true,
           description: 'Scan 1C XML configuration sources for Git conflict markers, missing/orphan objects, and duplicate UUIDs.',
           inputSchema: {
             type: 'object',
@@ -4392,6 +4431,7 @@ export function apply(ctx, config = {}) {
         },
         {
           name: 'onec_parse_check_log',
+          readOnlyHint: true,
           description: 'Parse 1C CheckConfig/CheckModules or ibcmd output into structured problems with semantic error codes.',
           inputSchema: {
             type: 'object',
@@ -4402,7 +4442,7 @@ export function apply(ctx, config = {}) {
         },
         {
           name: 'onec_build_artifact',
-          description: 'Build/dump .epf/.erf/.cf/.cfe or run CheckConfig using local 1C platform (ibcmd with 1cv8 fallback, pre-build Rust BSL check, stand.platform priority).',
+          description: 'Build/dump .epf/.erf/.cf/.cfe or run CheckConfig using local 1C platform (ibcmd with 1cv8 fallback, useTempInfobase for .epf/.erf/.cfe, pre-build Rust BSL check, stand.platform priority).',
           inputSchema: {
             type: 'object',
             properties: {
@@ -4420,6 +4460,11 @@ export function apply(ctx, config = {}) {
               standId: { type: 'string' },
               preferredVersion: { type: 'string' },
               engine: { type: 'string', enum: ['auto', 'ibcmd', 'designer'] },
+              useTempInfobase: {
+                type: 'boolean',
+                description: 'Build on an ephemeral file infobase in TEMP: supported for epf/erf and compile_cfe (requires sourcePath + outputPath + ibcmd). Rejected for compile_cf.',
+              },
+              timeoutSec: { type: 'number', description: 'Execution timeout in seconds (default 300).' },
               threads: { type: 'number' },
               skipBslCheck: { type: 'boolean' },
             },
@@ -4428,12 +4473,34 @@ export function apply(ctx, config = {}) {
           execute: async (args, execCtx) => {
             const sid = String(execCtx?.sessionId || execCtx?.agent?.session?.id || 'default');
             const action = String(args?.action || '').trim();
-            const isCompileBslTarget = /^(?:build-epf|build-erf|compile_epf|compile_erf|compile_cfe)$/i.test(action);
+            const normAction = action.toLowerCase();
+            const isCompileCfe = normAction === 'compile_cfe' || normAction === 'build-cfe';
+            const TEMP_IB_SUPPORTED_ACTIONS = new Set([
+              'build-epf', 'dump-epf', 'build-erf', 'dump-erf',
+              'compile_epf', 'compile_erf', 'dump_epf', 'dump_erf',
+              'compile_cfe', 'build-cfe',
+            ]);
+            if (args?.useTempInfobase && !TEMP_IB_SUPPORTED_ACTIONS.has(normAction)) {
+              return {
+                ok: false,
+                action,
+                error: `useTempInfobase для "${action}" не поддерживается: укажите целевой standId и уберите флаг useTempInfobase (временная ИБ поддерживается только для .epf/.erf и compile_cfe).`,
+              };
+            }
+            if (isCompileCfe && args?.useTempInfobase && !(String(args?.sourcePath || '').trim() && String(args?.outputPath || '').trim())) {
+              return {
+                ok: false,
+                action,
+                error: 'Для compile_cfe с useTempInfobase укажите sourcePath (каталог исходников расширения) и outputPath (итоговый .cfe): временная база удаляется после сборки.',
+              };
+            }
+            const isCompileBslTarget = /^(?:build-epf|build-erf|compile_epf|compile_erf|compile_cfe|build-cfe)$/i.test(action);
             const pathState = getPathResolveState();
 
             let resolvedSource = '';
+            const allowSparseCfeSource = isCompileCfe && Boolean(args?.useTempInfobase);
             if (args?.sourcePath) {
-              const rpSrc = resolveToolPath(args.sourcePath, { execCtx, state: pathState, mustExist: true });
+              const rpSrc = resolveToolPath(args.sourcePath, { execCtx, state: pathState, mustExist: !allowSparseCfeSource });
               if (!rpSrc.ok) return { ok: false, error: rpSrc.error, checkedBases: rpSrc.checkedBases };
               resolvedSource = rpSrc.path;
             }
@@ -4446,7 +4513,7 @@ export function apply(ctx, config = {}) {
             // Pre-build Rust bsl-analyzer gate (respects skipBslCheck & sessionToggles)
             let bslPreCheck = null;
             const toggles = routes._getSessionToggles();
-            if (isCompileBslTarget && resolvedSource && !args?.skipBslCheck && toggles.rustBslEnabled) {
+            if (isCompileBslTarget && resolvedSource && existsSync(resolvedSource) && !args?.skipBslCheck && toggles.rustBslEnabled) {
               const { ui, installBaseDir } = await routes._resolveInstallPaths();
               const bslInfo = await inspectBslServer(ui.bslExe || '', installBaseDir, ui.bslEngine || 'auto');
               const bslExe = bslInfo.engine === 'bsl-analyzer' && bslInfo.installed ? bslInfo.path : cachedBslPath;
@@ -4485,6 +4552,115 @@ export function apply(ctx, config = {}) {
               explicitExe: stand?.platform ? '' : (cachedUi.platformExe || ''),
             });
             const chosenEntry = selectPreferredPlatformEntry(platforms, effPreferredVer);
+
+            if (isCompileCfe && args?.useTempInfobase) {
+              const cfeOut = resolve(resolvedOutput);
+              const cfeIbcmd = config.buildIbcmdExe
+                || resolvePreferredIbcmd(platforms, chosenExe, effPreferredVer)
+                || (chosenExe ? findIbcmdNear(chosenExe) : '');
+              const cfeBase = { engine: 'ibcmd', platformExe: cfeIbcmd || '', usedTempInfobase: true, action, outputPath: cfeOut };
+              if (!cfeIbcmd || (!config.ibcmdRunner && !existsSync(cfeIbcmd))) {
+                return {
+                  ok: false,
+                  ...cfeBase,
+                  error: 'Не найден ibcmd.exe: сборка .cfe на временной ИБ выполняется через ibcmd. Установите платформу 1С или укажите standId.',
+                  ...(bslPreCheck ? { bslCheck: bslPreCheck } : {}),
+                };
+              }
+              const cfeTmpOut = join(tmpdir(), `onec-cfe-out-${process.pid}-${randomBytes(4).toString('hex')}`);
+              const cfeTimeoutMs = Math.max(15, Math.min(1800, Number(args?.timeoutSec) || 300)) * 1000;
+              // Resolve enclosing Git repo & relative prefix regardless of whether local sparse files exist on disk.
+              let cfeGitRepoDir = '';
+              let cfeGitExtPrefix = '';
+              let cfeFallbackExtRoot = '';
+              let probeDir = resolve(resolvedSource);
+              for (let depth = 0; depth < 24; depth += 1) {
+                if (existsSync(join(probeDir, '.git'))) {
+                  let hasHeadCommit = false;
+                  try {
+                    execFileSync('git', ['-C', probeDir, 'rev-parse', '--verify', 'HEAD'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
+                    hasHeadCommit = true;
+                  } catch { /* unborn or unreadable repo */ }
+                  if (hasHeadCommit) {
+                    const relToRepo = relative(probeDir, resolve(resolvedSource)).replace(/\\/g, '/');
+                    if (!relToRepo.startsWith('..') && !isAbsolute(relToRepo)) {
+                      cfeGitRepoDir = probeDir;
+                      cfeGitExtPrefix = relToRepo === '.' ? '' : relToRepo;
+                      const fbRepo = resolveFallbackRepoDir(probeDir);
+                      if (fbRepo) {
+                        cfeFallbackExtRoot = cfeGitExtPrefix ? join(fbRepo, cfeGitExtPrefix) : fbRepo;
+                      }
+                    }
+                  }
+                  break;
+                }
+                const parentDir = dirname(probeDir);
+                if (!parentDir || parentDir === probeDir) break;
+                probeDir = parentDir;
+              }
+              if (!existsSync(resolvedSource) && !cfeGitRepoDir) {
+                return {
+                  ok: false,
+                  ...cfeBase,
+                  code: 'SOURCE_NOT_FOUND',
+                  error: `Каталог исходников расширения не найден: ${resolvedSource}`,
+                  ...(bslPreCheck ? { bslCheck: bslPreCheck } : {}),
+                };
+              }
+              try {
+                const built = await buildExtensionCfe({
+                  extRoot: resolvedSource,
+                  fallbackExtRoot: cfeFallbackExtRoot,
+                  gitRepoDir: cfeGitRepoDir,
+                  gitExtPrefix: cfeGitExtPrefix,
+                  extName: String(args?.extensionName || '').trim(),
+                  outDir: cfeTmpOut,
+                  ibcmdExe: cfeIbcmd,
+                  ibcmdRunner: config.ibcmdRunner || null,
+                  timeoutMs: cfeTimeoutMs,
+                });
+                if (!built.ok) {
+                  return {
+                    ok: false,
+                    ...cfeBase,
+                    code: built.code,
+                    error: `Сборка .cfe на временной ИБ не удалась (${built.code}): ${built.error || 'ibcmd не сообщил причину'}`,
+                    ...(bslPreCheck ? { bslCheck: bslPreCheck } : {}),
+                  };
+                }
+                try {
+                  mkdirSync(dirname(cfeOut), { recursive: true });
+                  copyFileSync(built.cfePath, cfeOut);
+                } catch (copyErr) {
+                  return {
+                    ok: false,
+                    ...cfeBase,
+                    code: 'OUTPUT_WRITE_FAILED',
+                    error: `Не удалось сохранить итоговый .cfe в ${cfeOut}: ${String(copyErr?.message || copyErr)}`,
+                    ...(bslPreCheck ? { bslCheck: bslPreCheck } : {}),
+                  };
+                }
+                const check = inspectBuildOutput(cfeOut);
+                const cfeRes = {
+                  ok: check.ok,
+                  ...cfeBase,
+                  extensionName: built.extensionName,
+                  ...(check.ok ? { outputSizeBytes: check.sizeBytes, sha256: built.sha256 } : { error: check.error }),
+                  ...(bslPreCheck ? { bslCheck: bslPreCheck } : {}),
+                };
+                const cfeEv = evaluateToolEvidence(
+                  'onec_build_artifact',
+                  { ...(args || {}), sourcePath: resolvedSource, outputPath: cfeOut },
+                  cfeRes,
+                  { sessionCwd: String(execCtx?.cwd || execCtx?.agent?.cwd || getPathResolveState().workspaceRoot || '') },
+                );
+                if (cfeEv) routes._ledger.recordCheck(sid, cfeEv);
+                return cfeRes;
+              } finally {
+                try { rmSync(cfeTmpOut, { recursive: true, force: true }); } catch { /* ignore */ }
+              }
+            }
+
             if (!chosenEntry && !chosenExe && action !== 'check_integrity') {
               throw new Error('Платформа 1С не найдена');
             }
@@ -4497,8 +4673,9 @@ export function apply(ctx, config = {}) {
               platformPath: chosenExe ? dirname(chosenExe) : (chosenEntry?.path || ''),
               detectedPlatforms: platforms,
               preferredVersion: effPreferredVer,
-              stand,
+              stand: args?.useTempInfobase ? null : stand,
               engine: args?.engine || 'auto',
+              timeoutSec: args?.timeoutSec,
               threads: args?.threads || 3,
             });
             const buildEv = evaluateToolEvidence(
@@ -4637,6 +4814,7 @@ export function apply(ctx, config = {}) {
         },
         {
           name: 'onec_source_snapshot',
+          readOnlyHint: true,
           description: 'Resolve or download a local cached copy of a 1C module from onec_lite so Markdown links with #L anchors open locally in chat.',
           inputSchema: {
             type: 'object',
@@ -4796,8 +4974,10 @@ export function apply(ctx, config = {}) {
                 return { checks: checksOut, skippedChecks: skippedOut };
               };
 
+              const fallbackRepoDir = String(selectedRepo?.repoDir || gb.repoDir || '').trim();
               const binaryBuilder = async (binOpts) => buildBinaryArtifactsForGitBuild({
                 ...binOpts,
+                fallbackRepoDir: binOpts.fallbackRepoDir || fallbackRepoDir,
                 ibcmdExe,
                 platformVersion: preferredEntry?.version || ui.preferredPlatformVersion || '8.3.27',
               });
@@ -4805,6 +4985,7 @@ export function apply(ctx, config = {}) {
               return packageGitBuildArtifact({
                 taskId: String(args?.taskId || ''),
                 repoDir: resolvedRepoDir,
+                fallbackRepoDir,
                 buildRoot: resolvedBuildRoot,
                 baseRef: String(args?.baseRef || ''),
                 artifactKind: String(args?.artifactKind || gb.defaultArtifactKind || 'patch_xml'),
@@ -4848,7 +5029,25 @@ export function apply(ctx, config = {}) {
               if (!targetBuildDir || !existsSync(join(targetBuildDir, 'manifest.json'))) {
                 return { ok: false, code: 'BUILD_MANIFEST_NOT_FOUND', error: `Не найден manifest.json сборки (${targetBuildDir || 'сначала выполните operation="build"'}).` };
               }
-              const manifest = JSON.parse(readFileSync(join(targetBuildDir, 'manifest.json'), 'utf8'));
+              let manifest;
+              try {
+                manifest = parseJsonStripBom(readFileSync(join(targetBuildDir, 'manifest.json'), 'utf8'));
+              } catch (parseErr) {
+                return {
+                  ok: false,
+                  code: 'INVALID_MANIFEST',
+                  error: `Не удалось прочитать manifest.json в ${targetBuildDir}: ${String(parseErr?.message || parseErr)}`,
+                };
+              }
+              const validCheck = validateGitBuildManifest(manifest);
+              if (!validCheck.ok) return validCheck;
+              if (manifest?.checksSummary && typeof manifest.checksSummary.failed === 'number' && manifest.checksSummary.failed > 0) {
+                return {
+                  ok: false,
+                  code: 'CHECKS_FAILED_BLOCK_APPLY',
+                  error: `Частичная загрузка заблокирована: в манифесте сборки есть проваленные проверки (${manifest.checksSummary.failed}). Исправьте ошибки и пересоберите пакет.`,
+                };
+              }
               let expectedRepoDir = selectedRepo?.repoDir || '';
               if (expectedRepoDir && manifest?.source?.repoDir && await isGitWorktreeOfRepo(manifest.source.repoDir, expectedRepoDir)) {
                 expectedRepoDir = manifest.source.repoDir;

@@ -1,6 +1,6 @@
 // Clean-room MIT compact Stub-CF (`delta.cf` + `merge-settings.xml`) and native `.cfe` builder
 // for 1C configurations and extensions via `ibcmd` without requiring a full multi-GB reference DB.
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   copyFileSync,
@@ -14,8 +14,10 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { inspectBuildOutput, snapshotBuildOutput } from './build-output-check.js';
+import { extractGitHeadFiles, openGitHeadReader } from './git-head-reader.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -248,21 +250,284 @@ function safeRmDir(dirPath) {
   }
 }
 
+function parseExtensionConfigMetaFromXml(xml) {
+  const src = safeStr(xml);
+  if (!src) return null;
+  const isExt = /<ConfigurationExtensionPurpose>/.test(src) || /<ObjectBelonging>Adopted<\/ObjectBelonging>/.test(src) || /<xr:State>Extended<\/xr:State>/.test(src);
+  const nameMatch = src.match(/<Name>([^<]+)<\/Name>/);
+  const prefixMatch = src.match(/<NamePrefix>([^<]*)<\/NamePrefix>/);
+  return {
+    isExtension: isExt,
+    name: nameMatch ? nameMatch[1].trim() : '',
+    namePrefix: prefixMatch ? prefixMatch[1].trim() : '',
+  };
+}
+
 function parseExtensionConfigMeta(configXmlPath) {
-  if (!existsSync(configXmlPath)) return null;
+  if (!configXmlPath || !existsSync(configXmlPath)) return null;
   try {
-    const xml = readUtf8StripBom(configXmlPath);
-    const isExt = /<ConfigurationExtensionPurpose>/.test(xml) || /<ObjectBelonging>Adopted<\/ObjectBelonging>/.test(xml) || /<xr:State>Extended<\/xr:State>/.test(xml);
-    const nameMatch = xml.match(/<Name>([^<]+)<\/Name>/);
-    const prefixMatch = xml.match(/<NamePrefix>([^<]*)<\/NamePrefix>/);
-    return {
-      isExtension: isExt,
-      name: nameMatch ? nameMatch[1].trim() : '',
-      namePrefix: prefixMatch ? prefixMatch[1].trim() : '',
-    };
+    return parseExtensionConfigMetaFromXml(readUtf8StripBom(configXmlPath));
   } catch {
     return null;
   }
+}
+
+function sameFsPath(a, b) {
+  const na = resolve(safeStr(a)).replace(/[\\/]+$/, '');
+  const nb = resolve(safeStr(b)).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+
+function runGitSyncText(repoDir, args, timeoutMs = 10_000) {
+  try {
+    return execFileSync('git', ['-c', 'core.quotepath=false', '-C', repoDir, ...args], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: timeoutMs,
+      maxBuffer: 32 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves a verified base clone for a sparse git worktree:
+ * accepts `fallbackRepoDir` ONLY if it shares `--git-common-dir`, has the exact same `HEAD` SHA,
+ * and has a clean working tree. Otherwise returns `''` so base files come strictly from `git HEAD`.
+ */
+export function resolveFallbackRepoDir(repoDir, explicitFallback = '') {
+  const absRepo = safeStr(repoDir).trim() ? resolve(safeStr(repoDir).trim()) : '';
+  if (!absRepo || !existsSync(absRepo)) return '';
+
+  const repoCommonRaw = runGitSyncText(absRepo, ['rev-parse', '--git-common-dir']);
+  const repoHead = runGitSyncText(absRepo, ['rev-parse', 'HEAD'])?.trim() || '';
+  const repoCommon = repoCommonRaw ? resolve(absRepo, repoCommonRaw.trim()) : '';
+
+  const isVerifiedFallback = (candidateDir) => {
+    if (!candidateDir || !existsSync(candidateDir) || sameFsPath(candidateDir, absRepo)) return false;
+    if (!repoCommon || !repoHead) return false;
+    const candCommonRaw = runGitSyncText(candidateDir, ['rev-parse', '--git-common-dir']);
+    if (!candCommonRaw) return false;
+    const candCommon = resolve(candidateDir, candCommonRaw.trim());
+    if (!sameFsPath(candCommon, repoCommon)) return false;
+    const candHead = runGitSyncText(candidateDir, ['rev-parse', 'HEAD'])?.trim() || '';
+    if (!candHead || candHead !== repoHead) return false;
+    const candStatus = runGitSyncText(candidateDir, ['status', '--porcelain=v1', '-z']);
+    if (candStatus === null || candStatus.length > 0) return false;
+    // Reject sparse-checkout fallback repos because tracked HEAD files may be absent on disk.
+    const candSparse = runGitSyncText(candidateDir, ['config', '--bool', 'core.sparseCheckout'])?.trim();
+    if (candSparse === 'true') return false;
+    return true;
+  };
+
+  const explicit = safeStr(explicitFallback).trim();
+  if (explicit) {
+    const absExplicit = resolve(explicit);
+    if (isVerifiedFallback(absExplicit)) return absExplicit;
+  }
+
+  if (repoCommon && basename(repoCommon).toLowerCase() === '.git') {
+    const mainDir = dirname(repoCommon);
+    if (isVerifiedFallback(mainDir)) return mainDir;
+  }
+  return '';
+}
+
+export function readGitHeadBuffer(repoDir, relGitPath) {
+  if (!repoDir || !relGitPath) return null;
+  const norm = safeStr(relGitPath).replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!norm) return null;
+  try {
+    return execFileSync('git', ['-c', 'core.quotepath=false', '-C', repoDir, 'show', `HEAD:${norm}`], {
+      windowsHide: true,
+      timeout: 15_000,
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function readGitHeadFile(repoDir, relGitPath) {
+  const buf = readGitHeadBuffer(repoDir, relGitPath);
+  return buf ? buf.toString('utf8') : null;
+}
+
+export function listGitHeadTree(repoDir, relGitPrefix = '') {
+  if (!repoDir) return null;
+  const norm = safeStr(relGitPrefix).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const args = ['ls-tree', '-r', '--name-only', 'HEAD'];
+  if (norm) args.push('--', norm);
+  const out = runGitSyncText(repoDir, args, 15_000);
+  if (out === null) return null;
+  return out.split(/\r?\n/).filter(Boolean);
+}
+
+export function detectWorkingTreeDeletedFiles(repoDir) {
+  if (!repoDir || !existsSync(repoDir)) return [];
+  const raw = runGitSyncText(repoDir, ['status', '--porcelain=v1', '-z', '--untracked-files=no']);
+  if (!raw) return [];
+  const deleted = [];
+  const tokens = raw.split('\0');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const code = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (code.includes('R') || code.includes('C')) {
+      const origPath = tokens[i + 1] || '';
+      i += 1;
+      if (code.includes('R') && origPath) deleted.push(origPath.replace(/\\/g, '/'));
+    } else if (code.includes('D') && filePath) {
+      deleted.push(filePath.replace(/\\/g, '/'));
+    }
+  }
+  return [...new Set(deleted)];
+}
+
+export async function materializeGitPrefixToDir(gitRepoDir, gitPrefix, dstDir) {
+  const files = listGitHeadTree(gitRepoDir, gitPrefix);
+  if (!Array.isArray(files)) {
+    throw new Error(`Не удалось перечислить файлы git HEAD (${gitPrefix || '.'}) в ${gitRepoDir}`);
+  }
+  const normPrefix = safeStr(gitPrefix).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const items = [];
+  for (const gitPath of files) {
+    const rel = normPrefix
+      ? (gitPath.toLowerCase().startsWith(`${normPrefix.toLowerCase()}/`) ? gitPath.slice(normPrefix.length + 1) : '')
+      : gitPath;
+    if (rel) items.push({ gitPath, dst: join(dstDir, rel) });
+  }
+  const written = await extractGitHeadFiles(gitRepoDir, items);
+  if (written !== items.length) {
+    throw new Error(`Не удалось извлечь все файлы git HEAD (${gitPrefix || '.'}): извлечено ${written} из ${items.length}`);
+  }
+  return written;
+}
+
+export function applyDeletionsUnderPrefix(dstDir, relPrefix, deletedFiles = []) {
+  if (!dstDir || !Array.isArray(deletedFiles) || deletedFiles.length === 0) return;
+  const normPrefix = safeStr(relPrefix).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const prefixWithSlash = normPrefix ? `${normPrefix.toLowerCase()}/` : '';
+  for (const rawDel of deletedFiles) {
+    if (typeof rawDel !== 'string') continue;
+    const normDel = rawDel.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normDel) continue;
+    let relInside = normDel;
+    if (prefixWithSlash) {
+      if (!normDel.toLowerCase().startsWith(prefixWithSlash)) continue;
+      relInside = normDel.slice(prefixWithSlash.length);
+    }
+    if (!relInside || relInside.startsWith('..')) continue;
+    const target = join(dstDir, relInside);
+    if (existsSync(target)) {
+      try { rmSync(target, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+}
+
+function isRegularFile(filePath) {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Materializes a complete tree overlay for extensions/objects in sparse worktrees:
+ * 1) base from verified clean same-HEAD fallback or async `git cat-file --batch` of `HEAD`;
+ * 2) overlays working-tree edits from `repoDir`;
+ * 3) removes files listed in `deletedFiles`;
+ * 4) verifies tree completeness against `git HEAD`.
+ */
+export async function materializeTreeOverlay({
+  repoDir,
+  relPrefix = '',
+  dstDir,
+  fallbackRepoDir = '',
+  deletedFiles = [],
+} = {}) {
+  const absRepo = resolve(safeStr(repoDir));
+  const normPrefix = safeStr(relPrefix).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const localSrc = normPrefix ? join(absRepo, normPrefix) : absRepo;
+  const verifiedFb = resolveFallbackRepoDir(absRepo, fallbackRepoDir);
+  const fbSrc = verifiedFb ? (normPrefix ? join(verifiedFb, normPrefix) : verifiedFb) : '';
+
+  mkdirSync(dstDir, { recursive: true });
+  const isGitRepo = Boolean(runGitSyncText(absRepo, ['rev-parse', 'HEAD'])?.trim());
+  const headFiles = isGitRepo ? listGitHeadTree(absRepo, normPrefix) : [];
+  if (isGitRepo && headFiles === null) {
+    return { ok: false, complete: false, baseCount: 0, headFilesCount: -1 };
+  }
+  let baseCount = 0;
+
+  if (fbSrc && existsSync(fbSrc) && statSync(fbSrc).isDirectory()) {
+    copyDirSafe(fbSrc, dstDir);
+    baseCount = headFiles.length || 1;
+    // Backfill any tracked HEAD files missing from a sparse/partial fallback directory.
+    if (headFiles.length > 0) {
+      const preDelKeys = new Set(
+        (Array.isArray(deletedFiles) ? deletedFiles : [])
+          .filter((f) => typeof f === 'string')
+          .map((f) => {
+            const n = f.replace(/\\/g, '/').replace(/^\/+/, '');
+            return process.platform === 'win32' ? n.toLowerCase() : n;
+          }),
+      );
+      const preSlash = normPrefix ? `${normPrefix.toLowerCase()}/` : '';
+      const missingItems = [];
+      for (const gp of headFiles) {
+        const key = process.platform === 'win32' ? gp.toLowerCase() : gp;
+        if (preDelKeys.has(key)) continue;
+        const rel = preSlash
+          ? (gp.toLowerCase().startsWith(preSlash) ? gp.slice(preSlash.length) : '')
+          : gp;
+        if (rel && !isRegularFile(join(dstDir, rel))) {
+          missingItems.push({ gitPath: gp, dst: join(dstDir, rel) });
+        }
+      }
+      if (missingItems.length > 0) {
+        await extractGitHeadFiles(absRepo, missingItems);
+      }
+    }
+  } else if (headFiles.length > 0) {
+    baseCount = await materializeGitPrefixToDir(absRepo, normPrefix, dstDir);
+  }
+
+  if (existsSync(localSrc) && statSync(localSrc).isDirectory()) {
+    copyDirSafe(localSrc, dstDir);
+  }
+
+  applyDeletionsUnderPrefix(dstDir, normPrefix, deletedFiles);
+
+  const deletedKeys = new Set(
+    (Array.isArray(deletedFiles) ? deletedFiles : [])
+      .filter((f) => typeof f === 'string')
+      .map((f) => {
+        const n = f.replace(/\\/g, '/').replace(/^\/+/, '');
+        return process.platform === 'win32' ? n.toLowerCase() : n;
+      }),
+  );
+  const prefixWithSlash = normPrefix ? `${normPrefix.toLowerCase()}/` : '';
+  let complete = isRegularFile(join(dstDir, 'Configuration.xml'));
+  if (complete && headFiles.length > 0) {
+    for (const gp of headFiles) {
+      const key = process.platform === 'win32' ? gp.toLowerCase() : gp;
+      if (deletedKeys.has(key)) continue;
+      const rel = prefixWithSlash
+        ? (gp.toLowerCase().startsWith(prefixWithSlash) ? gp.slice(prefixWithSlash.length) : '')
+        : gp;
+      if (rel && !isRegularFile(join(dstDir, rel))) {
+        complete = false;
+        break;
+      }
+    }
+  }
+  return { ok: complete, complete, baseCount, headFilesCount: headFiles.length };
 }
 
 function extractTargetObjectRefFromRelPath(relPathWithinConfigRoot) {
@@ -281,22 +546,91 @@ function extractTargetObjectRefFromRelPath(relPathWithinConfigRoot) {
  * - `extensions/<extDir>/...` -> extensions (`.cfe`)
  * - `src/...` (or root with `Configuration.xml`) -> main configuration (`Stub-CF`)
  */
-export function detectChangedScopes(repoDir, changedFiles = []) {
+export function detectChangedScopes(repoDir, changedFiles = [], options = {}) {
   const absRepo = resolve(safeStr(repoDir));
+  const opts = options && typeof options === 'object' ? options : {};
   const fileList = Array.isArray(changedFiles) ? changedFiles : [];
   const extMap = new Map();
   const mainFiles = [];
   const mainObjects = new Set();
 
+  let fallbackRepoCached;
+  const getFallbackRepo = () => {
+    if (fallbackRepoCached === undefined) {
+      fallbackRepoCached = resolveFallbackRepoDir(absRepo, opts.fallbackRepoDir || opts.baseRepoDir || '');
+    }
+    return fallbackRepoCached;
+  };
+
   const rootCfgPath = join(absRepo, 'Configuration.xml');
   const srcCfgPath = join(absRepo, 'src', 'Configuration.xml');
-  const rootMeta = parseExtensionConfigMeta(rootCfgPath);
+  let rootMeta = parseExtensionConfigMeta(rootCfgPath);
+  let standaloneFallbackRoot = '';
+  let standaloneGitRepoDir = '';
 
   let mainSrcRoot = '';
+  let mainFallbackSrcRoot = '';
+  let mainGitRepoDir = '';
+  let mainGitSrcPrefix = '';
+
+  const isGitRepo = Boolean(runGitSyncText(absRepo, ['rev-parse', 'HEAD'])?.trim());
+
   if (existsSync(srcCfgPath)) {
     mainSrcRoot = join(absRepo, 'src');
+    if (isGitRepo) {
+      mainGitRepoDir = absRepo;
+      mainGitSrcPrefix = 'src';
+    }
   } else if (existsSync(rootCfgPath) && !rootMeta?.isExtension) {
     mainSrcRoot = absRepo;
+    if (isGitRepo) {
+      mainGitRepoDir = absRepo;
+      mainGitSrcPrefix = '';
+    }
+  } else if (!rootMeta?.isExtension) {
+    const fb = getFallbackRepo();
+    if (fb && existsSync(join(fb, 'src', 'Configuration.xml'))) {
+      mainSrcRoot = join(absRepo, 'src');
+      mainFallbackSrcRoot = join(fb, 'src');
+      if (isGitRepo) {
+        mainGitRepoDir = absRepo;
+        mainGitSrcPrefix = 'src';
+      }
+    } else if (fb && existsSync(join(fb, 'Configuration.xml'))) {
+      const fbRootMeta = parseExtensionConfigMeta(join(fb, 'Configuration.xml'));
+      if (fbRootMeta?.isExtension) {
+        rootMeta = fbRootMeta;
+        standaloneFallbackRoot = fb;
+        if (isGitRepo) standaloneGitRepoDir = absRepo;
+      } else {
+        mainSrcRoot = absRepo;
+        mainFallbackSrcRoot = fb;
+        if (isGitRepo) {
+          mainGitRepoDir = absRepo;
+          mainGitSrcPrefix = '';
+        }
+      }
+    } else {
+      const headSrcCfg = readGitHeadFile(absRepo, 'src/Configuration.xml');
+      if (headSrcCfg !== null) {
+        mainSrcRoot = join(absRepo, 'src');
+        mainGitRepoDir = absRepo;
+        mainGitSrcPrefix = 'src';
+      } else {
+        const headRootCfg = readGitHeadFile(absRepo, 'Configuration.xml');
+        if (headRootCfg !== null) {
+          const headMeta = parseExtensionConfigMetaFromXml(headRootCfg);
+          if (headMeta?.isExtension) {
+            rootMeta = headMeta;
+            standaloneGitRepoDir = absRepo;
+          } else {
+            mainSrcRoot = absRepo;
+            mainGitRepoDir = absRepo;
+            mainGitSrcPrefix = '';
+          }
+        }
+      }
+    }
   }
 
   for (const rawFile of fileList) {
@@ -308,19 +642,98 @@ export function detectChangedScopes(repoDir, changedFiles = []) {
     if (extMatch) {
       const extDirName = extMatch[1];
       const relInside = extMatch[2];
-      const extRoot = existsSync(join(absRepo, 'extensions', extDirName, 'Configuration.xml'))
-        ? join(absRepo, 'extensions', extDirName)
-        : existsSync(join(absRepo, 'extensions', extDirName, 'src', 'Configuration.xml'))
-          ? join(absRepo, 'extensions', extDirName, 'src')
-          : join(absRepo, 'extensions', extDirName);
+      const known = extMap.get(extDirName);
+      if (known) {
+        known.files.push(norm);
+        const knownRef = extractTargetObjectRefFromRelPath(relInside.replace(/^src\//i, ''));
+        if (knownRef) known.objects.add(knownRef);
+        continue;
+      }
+      const directExtDir = join(absRepo, 'extensions', extDirName);
+      const nestedExtDir = join(directExtDir, 'src');
+      let extRoot = directExtDir;
+      let hasConfigXml = false;
+      let meta = null;
+      let fallbackRootDir = '';
+      let gitRepoDir = '';
+      let gitExtPrefix = '';
+
+      if (existsSync(join(directExtDir, 'Configuration.xml'))) {
+        extRoot = directExtDir;
+        hasConfigXml = true;
+        meta = parseExtensionConfigMeta(join(directExtDir, 'Configuration.xml'));
+        if (isGitRepo) {
+          gitRepoDir = absRepo;
+          gitExtPrefix = `extensions/${extDirName}`;
+          const fb = getFallbackRepo();
+          if (fb && existsSync(join(fb, 'extensions', extDirName, 'Configuration.xml'))) {
+            fallbackRootDir = join(fb, 'extensions', extDirName);
+          }
+        }
+      } else if (existsSync(join(nestedExtDir, 'Configuration.xml'))) {
+        extRoot = nestedExtDir;
+        hasConfigXml = true;
+        meta = parseExtensionConfigMeta(join(nestedExtDir, 'Configuration.xml'));
+        if (isGitRepo) {
+          gitRepoDir = absRepo;
+          gitExtPrefix = `extensions/${extDirName}/src`;
+          const fb = getFallbackRepo();
+          if (fb && existsSync(join(fb, 'extensions', extDirName, 'src', 'Configuration.xml'))) {
+            fallbackRootDir = join(fb, 'extensions', extDirName, 'src');
+          }
+        }
+      } else {
+        const fb = getFallbackRepo();
+        const fbDirect = fb ? join(fb, 'extensions', extDirName) : '';
+        const fbNested = fb ? join(fbDirect, 'src') : '';
+        if (fbDirect && existsSync(join(fbDirect, 'Configuration.xml'))) {
+          extRoot = directExtDir;
+          fallbackRootDir = fbDirect;
+          if (isGitRepo) {
+            gitRepoDir = absRepo;
+            gitExtPrefix = `extensions/${extDirName}`;
+          }
+          hasConfigXml = true;
+          meta = parseExtensionConfigMeta(join(fbDirect, 'Configuration.xml'));
+        } else if (fbNested && existsSync(join(fbNested, 'Configuration.xml'))) {
+          extRoot = nestedExtDir;
+          fallbackRootDir = fbNested;
+          if (isGitRepo) {
+            gitRepoDir = absRepo;
+            gitExtPrefix = `extensions/${extDirName}/src`;
+          }
+          hasConfigXml = true;
+          meta = parseExtensionConfigMeta(join(fbNested, 'Configuration.xml'));
+        } else {
+          const headDirectXml = readGitHeadFile(absRepo, `extensions/${extDirName}/Configuration.xml`);
+          if (headDirectXml !== null) {
+            extRoot = directExtDir;
+            gitRepoDir = absRepo;
+            gitExtPrefix = `extensions/${extDirName}`;
+            hasConfigXml = true;
+            meta = parseExtensionConfigMetaFromXml(headDirectXml);
+          } else {
+            const headNestedXml = readGitHeadFile(absRepo, `extensions/${extDirName}/src/Configuration.xml`);
+            if (headNestedXml !== null) {
+              extRoot = nestedExtDir;
+              gitRepoDir = absRepo;
+              gitExtPrefix = `extensions/${extDirName}/src`;
+              hasConfigXml = true;
+              meta = parseExtensionConfigMetaFromXml(headNestedXml);
+            }
+          }
+        }
+      }
+
       if (!extMap.has(extDirName)) {
-        const meta = parseExtensionConfigMeta(join(extRoot, 'Configuration.xml'));
         extMap.set(extDirName, {
           dirName: extDirName,
           rootDir: extRoot,
+          ...(fallbackRootDir ? { fallbackRootDir } : {}),
+          ...(gitRepoDir ? { gitRepoDir, gitExtPrefix } : {}),
           name: meta?.name || extDirName.replace(/[^A-Za-zА-Яа-яЁё0-9_]/g, '_'),
           namePrefix: meta?.namePrefix || `${extDirName.replace(/[^A-Za-zА-Яа-яЁё0-9_]/g, '_')}_`,
-          hasConfigurationXml: existsSync(join(extRoot, 'Configuration.xml')),
+          hasConfigurationXml: hasConfigXml,
           files: [],
           objects: new Set(),
         });
@@ -340,6 +753,8 @@ export function detectChangedScopes(repoDir, changedFiles = []) {
         extMap.set(extDirName, {
           dirName: extDirName,
           rootDir: absRepo,
+          ...(standaloneFallbackRoot ? { fallbackRootDir: standaloneFallbackRoot } : {}),
+          ...(standaloneGitRepoDir ? { gitRepoDir: standaloneGitRepoDir, gitExtPrefix: '' } : {}),
           name: rootMeta.name || extDirName,
           namePrefix: rootMeta.namePrefix || `${extDirName}_`,
           hasConfigurationXml: true,
@@ -370,6 +785,8 @@ export function detectChangedScopes(repoDir, changedFiles = []) {
     mainConfig: mainFiles.length > 0 && mainSrcRoot
       ? {
           srcRoot: mainSrcRoot,
+          ...(mainFallbackSrcRoot ? { fallbackSrcRoot: mainFallbackSrcRoot } : {}),
+          ...(mainGitRepoDir ? { gitRepoDir: mainGitRepoDir, gitSrcPrefix: mainGitSrcPrefix } : {}),
           files: mainFiles,
           objects: [...mainObjects].sort(),
         }
@@ -480,28 +897,49 @@ function extractCfgRefsFromTypeXml(typeXml) {
   return out;
 }
 
-function objectXmlExists(absSrc, objRef) {
-  if (!absSrc) return false;
+const gitCacheMisses = new Map();
+
+function resolveObjectXmlPath(absSrc, objRef, fallbackSrcRoot = '') {
   const parsed = parseObjectRef(objRef);
-  if (!parsed) return false;
-  return existsSync(join(absSrc, parsed.meta.dir, `${parsed.name}.xml`));
+  if (!parsed) return '';
+  if (absSrc) {
+    const p1 = join(absSrc, parsed.meta.dir, `${parsed.name}.xml`);
+    if (existsSync(p1)) return p1;
+  }
+  if (fallbackSrcRoot) {
+    const p2 = join(fallbackSrcRoot, parsed.meta.dir, `${parsed.name}.xml`);
+    if (existsSync(p2)) return p2;
+    gitCacheMisses.get(fallbackSrcRoot)?.add(`${parsed.meta.dir}/${parsed.name}.xml`);
+  }
+  return '';
 }
 
-function sanitizeTypeXmlForStub(typeXml, absSrc = '') {
+function objectXmlExists(absSrc, objRef, fallbackSrcRoot = '') {
+  return Boolean(resolveObjectXmlPath(absSrc, objRef, fallbackSrcRoot));
+}
+
+function sanitizeTypeXmlForStub(typeXml, absSrc = '', fallbackSrcRoot = '') {
   const fallback = '<Type><v8:Type>xs:string</v8:Type></Type>';
   const raw = safeStr(typeXml).trim();
-  if (!raw || !/<v8:(?:Type|TypeSet)>/.test(raw)) return fallback;
-  if (absSrc) {
+  if (!raw || !/<v8:(?:Type|TypeSet)\b[^>]*>/.test(raw)) return fallback;
+  if (absSrc || fallbackSrcRoot) {
     CFG_ANY_RE.lastIndex = 0;
     let m;
+    let allResolved = true;
     while ((m = CFG_ANY_RE.exec(raw)) !== null) {
       const prefix = m[1];
       const rawName = m[2];
       if (!Object.hasOwn(CFG_PREFIX_MAP, prefix)) continue;
       const mapped = CFG_PREFIX_MAP[prefix];
-      if (!SAFE_MD_NAME_RE.test(rawName)) return fallback;
-      if (!objectXmlExists(absSrc, `${mapped}.${rawName}`)) return fallback;
+      if (!SAFE_MD_NAME_RE.test(rawName)) {
+        allResolved = false;
+        continue;
+      }
+      if (!objectXmlExists(absSrc, `${mapped}.${rawName}`, fallbackSrcRoot)) {
+        allResolved = false;
+      }
     }
+    if (!allResolved) return fallback;
   }
   return raw;
 }
@@ -593,17 +1031,17 @@ export function parseFormDataPaths(xmlText) {
   return out;
 }
 
-function inspectMetadataObject(absSrc, objRef, cache) {
+function inspectMetadataObject(absSrc, objRef, cache, fallbackSrcRoot = '') {
   const parsedRef = parseObjectRef(objRef);
-  if (!absSrc || !parsedRef) {
+  if ((!absSrc && !fallbackSrcRoot) || !parsedRef) {
     const rawKey = safeStr(objRef);
     if (cache && rawKey) cache.set(rawKey, null);
     return null;
   }
-  const { ref, type, name, meta: metaInfo } = parsedRef;
+  const { ref, type, name } = parsedRef;
   if (cache && cache.has(ref)) return cache.get(ref);
-  const xmlPath = join(absSrc, metaInfo.dir, `${name}.xml`);
-  if (!existsSync(xmlPath)) {
+  const xmlPath = resolveObjectXmlPath(absSrc, ref, fallbackSrcRoot);
+  if (!xmlPath) {
     if (cache) cache.set(ref, null);
     return null;
   }
@@ -683,21 +1121,21 @@ function inspectMetadataObject(absSrc, objRef, cache) {
   return parsed;
 }
 
-function expandCandidateObjectRefs(absSrc, rawRefs, metaCache, typedDefinedTypes, refsOut, visitedDt = new Set()) {
+function expandCandidateObjectRefs(absSrc, rawRefs, metaCache, typedDefinedTypes, refsOut, visitedDt = new Set(), fallbackSrcRoot = '') {
   const expanded = [];
   const seen = new Set();
   for (const r of rawRefs || []) {
     if (!r) continue;
     if (r.startsWith('DefinedType.')) {
-      if (objectXmlExists(absSrc, r)) {
+      if (objectXmlExists(absSrc, r, fallbackSrcRoot)) {
         refsOut.add(r);
         typedDefinedTypes.add(r);
       }
       if (visitedDt.has(r)) continue;
       visitedDt.add(r);
-      const dtMeta = inspectMetadataObject(absSrc, r, metaCache);
+      const dtMeta = inspectMetadataObject(absSrc, r, metaCache, fallbackSrcRoot);
       if (dtMeta && dtMeta.definedTypeRefs.length > 0) {
-        const nested = expandCandidateObjectRefs(absSrc, dtMeta.definedTypeRefs, metaCache, typedDefinedTypes, refsOut, visitedDt);
+        const nested = expandCandidateObjectRefs(absSrc, dtMeta.definedTypeRefs, metaCache, typedDefinedTypes, refsOut, visitedDt, fallbackSrcRoot);
         for (const nr of nested) {
           if (!seen.has(nr)) {
             seen.add(nr);
@@ -743,6 +1181,7 @@ export function resolveFormDataPaths(options = {}) {
   }
 
   const absSrc = resolve(srcRootStr);
+  const absFallbackSrc = safeStr(opts.fallbackSrcRoot).trim() ? resolve(safeStr(opts.fallbackSrcRoot).trim()) : '';
   const metaCache = opts.metaCache instanceof Map ? opts.metaCache : new Map();
   const { attrs: formAttrs, additionalColumns } = parseFormAttributes(formXml);
   const dataPaths = parseFormDataPaths(formXml);
@@ -754,9 +1193,9 @@ export function resolveFormDataPaths(options = {}) {
     const rootSeg = segments[0];
     const formAttr = formAttrs.get(rootSeg);
     if (formAttr) {
-      const rootObjects = expandCandidateObjectRefs(absSrc, formAttr.refs, metaCache, typedDefinedTypes, refs);
+      const rootObjects = expandCandidateObjectRefs(absSrc, formAttr.refs, metaCache, typedDefinedTypes, refs, new Set(), absFallbackSrc);
       for (const objRef of rootObjects) {
-        if (objectXmlExists(absSrc, objRef)) refs.add(objRef);
+        if (objectXmlExists(absSrc, objRef, absFallbackSrc)) refs.add(objRef);
         states.push({ kind: 'object', objRef, depth: 0 });
       }
       if (formAttr.columns && formAttr.columns.size > 0) {
@@ -778,9 +1217,9 @@ export function resolveFormDataPaths(options = {}) {
         if (st.kind === 'table') {
           const colRefs = st.columns.get(seg);
           if (!colRefs) continue;
-          const expanded = expandCandidateObjectRefs(absSrc, colRefs, metaCache, typedDefinedTypes, refs);
+          const expanded = expandCandidateObjectRefs(absSrc, colRefs, metaCache, typedDefinedTypes, refs, new Set(), absFallbackSrc);
           for (const nextObj of expanded) {
-            if (objectXmlExists(absSrc, nextObj)) refs.add(nextObj);
+            if (objectXmlExists(absSrc, nextObj, absFallbackSrc)) refs.add(nextObj);
             if (!isLast) {
               if (st.depth >= maxDepth) {
                 diagnostics.push({ path: raw, reason: 'max_depth_exceeded', at: nextObj, maxDepth });
@@ -796,12 +1235,12 @@ export function resolveFormDataPaths(options = {}) {
           const tsAttr = st.tsMeta.attributes.get(seg);
           if (tsAttr) {
             addChildReq(childReqs, st.ownerObjRef, 'TabularSection', st.tsName, seg);
-            const expanded = expandCandidateObjectRefs(absSrc, tsAttr.refs, metaCache, typedDefinedTypes, refs);
+            const expanded = expandCandidateObjectRefs(absSrc, tsAttr.refs, metaCache, typedDefinedTypes, refs, new Set(), absFallbackSrc);
             for (const tr of tsAttr.refs) {
-              if (objectXmlExists(absSrc, tr)) refs.add(tr);
+              if (objectXmlExists(absSrc, tr, absFallbackSrc)) refs.add(tr);
             }
             for (const nextObj of expanded) {
-              if (objectXmlExists(absSrc, nextObj)) refs.add(nextObj);
+              if (objectXmlExists(absSrc, nextObj, absFallbackSrc)) refs.add(nextObj);
               if (!isLast) {
                 if (st.depth >= maxDepth) {
                   diagnostics.push({ path: raw, reason: 'max_depth_exceeded', at: nextObj, maxDepth });
@@ -814,9 +1253,9 @@ export function resolveFormDataPaths(options = {}) {
           }
           const addCols = additionalColumns.get(prefixPath);
           if (addCols && addCols.has(seg)) {
-            const expanded = expandCandidateObjectRefs(absSrc, addCols.get(seg), metaCache, typedDefinedTypes, refs);
+            const expanded = expandCandidateObjectRefs(absSrc, addCols.get(seg), metaCache, typedDefinedTypes, refs, new Set(), absFallbackSrc);
             for (const nextObj of expanded) {
-              if (objectXmlExists(absSrc, nextObj)) refs.add(nextObj);
+              if (objectXmlExists(absSrc, nextObj, absFallbackSrc)) refs.add(nextObj);
               if (!isLast) {
                 if (st.depth >= maxDepth) {
                   diagnostics.push({ path: raw, reason: 'max_depth_exceeded', at: nextObj, maxDepth });
@@ -842,13 +1281,13 @@ export function resolveFormDataPaths(options = {}) {
           if (!isLast) nextStates.push(st);
           continue;
         }
-        const meta = inspectMetadataObject(absSrc, st.objRef, metaCache);
+        const meta = inspectMetadataObject(absSrc, st.objRef, metaCache, absFallbackSrc);
         if (!meta) continue;
 
         if (OWNER_REF_ATTRS.has(seg)) {
           ownersRequired.add(st.objRef);
           for (const ownerRef of meta.owners) {
-            if (objectXmlExists(absSrc, ownerRef)) refs.add(ownerRef);
+            if (objectXmlExists(absSrc, ownerRef, absFallbackSrc)) refs.add(ownerRef);
             if (!isLast) {
               if (st.depth >= maxDepth) {
                 diagnostics.push({ path: raw, reason: 'max_depth_exceeded', at: ownerRef, maxDepth });
@@ -872,12 +1311,12 @@ export function resolveFormDataPaths(options = {}) {
         const attr = meta.attributes.get(seg);
         if (attr) {
           addChildReq(childReqs, st.objRef, attr.kind, seg);
-          const expanded = expandCandidateObjectRefs(absSrc, attr.refs, metaCache, typedDefinedTypes, refs);
+          const expanded = expandCandidateObjectRefs(absSrc, attr.refs, metaCache, typedDefinedTypes, refs, new Set(), absFallbackSrc);
           for (const tr of attr.refs) {
-            if (objectXmlExists(absSrc, tr)) refs.add(tr);
+            if (objectXmlExists(absSrc, tr, absFallbackSrc)) refs.add(tr);
           }
           for (const nextObj of expanded) {
-            if (objectXmlExists(absSrc, nextObj)) refs.add(nextObj);
+            if (objectXmlExists(absSrc, nextObj, absFallbackSrc)) refs.add(nextObj);
             if (!isLast) {
               if (st.depth >= maxDepth) {
                 diagnostics.push({ path: raw, reason: 'max_depth_exceeded', at: nextObj, maxDepth });
@@ -933,7 +1372,7 @@ function stripTabularSections(xmlBody) {
   return xmlBody.replace(/<TabularSection\s+uuid="[^"]+">[\s\S]*?<\/TabularSection>/g, '');
 }
 
-function buildStubChildObjectsXml(srcXmlText, reqs, absSrc = '') {
+function buildStubChildObjectsXml(srcXmlText, reqs, absSrc = '', fallbackSrcRoot = '') {
   if (!reqs) return '\t\t<ChildObjects/>\n';
   const blocks = [];
   const topXml = stripTabularSections(srcXmlText);
@@ -945,7 +1384,7 @@ function buildStubChildObjectsXml(srcXmlText, reqs, absSrc = '') {
     for (const fname of names) {
       const srcEntry = indexed.get(fname);
       const u = srcEntry?.uuid || randomUUID();
-      const typeXml = sanitizeTypeXmlForStub(extractTypeBlock(srcEntry?.body || ''), absSrc);
+      const typeXml = sanitizeTypeXmlForStub(extractTypeBlock(srcEntry?.body || ''), absSrc, fallbackSrcRoot);
       blocks.push(
         `\t\t\t<${kind} uuid="${u}">\n` +
         `\t\t\t\t<Properties>\n` +
@@ -969,7 +1408,7 @@ function buildStubChildObjectsXml(srcXmlText, reqs, absSrc = '') {
     const attrBlocks = [...attrs].sort().map((aname) => {
       const aEntry = tsAttrIndex.get(aname);
       const uA = aEntry?.uuid || randomUUID();
-      const typeXml = sanitizeTypeXmlForStub(extractTypeBlock(aEntry?.body || ''), absSrc);
+      const typeXml = sanitizeTypeXmlForStub(extractTypeBlock(aEntry?.body || ''), absSrc, fallbackSrcRoot);
       return (
         `\t\t\t\t\t<Attribute uuid="${uA}">\n` +
         `\t\t\t\t\t\t<Properties>\n` +
@@ -999,10 +1438,46 @@ function buildStubChildObjectsXml(srcXmlText, reqs, absSrc = '') {
   return `\t\t<ChildObjects>\n${blocks.join('\n')}\n\t\t</ChildObjects>\n`;
 }
 
+const STUB_FORM_PROP_TAGS = [
+  'DefaultObjectForm',
+  'DefaultFolderForm',
+  'DefaultListForm',
+  'DefaultChoiceForm',
+  'DefaultFolderChoiceForm',
+  'DefaultRecordForm',
+  'AuxiliaryObjectForm',
+  'AuxiliaryFolderForm',
+  'AuxiliaryListForm',
+  'AuxiliaryChoiceForm',
+  'AuxiliaryFolderChoiceForm',
+  'AuxiliaryRecordForm',
+  'DefaultForm',
+  'AuxiliaryForm',
+  'MainForm',
+];
+const STUB_FORM_PROP_RE = new RegExp(`<(${STUB_FORM_PROP_TAGS.join('|')})>[^<]*</\\1>`, 'g');
+
+export function sanitizeVerbatimStubXml(xml) {
+  let out = safeStr(xml);
+  out = out.replace(STUB_FORM_PROP_RE, '<$1/>');
+  out = out.replace(/<ChildObjects>([\s\S]*?)<\/ChildObjects>/g, (_full, inner) => {
+    const cleaned = inner
+      // Self-closing tags MUST be stripped before paired tags so `<Form/>...<Form>B</Form>` never eats `<EnumValue>`.
+      .replace(/[ \t]*<Form\b[^>]*\/>[ \t]*\r?\n?/g, '')
+      .replace(/[ \t]*<Form\b[^>]*>[\s\S]*?<\/Form>[ \t]*\r?\n?/g, '')
+      .replace(/[ \t]*<Template\b[^>]*\/>[ \t]*\r?\n?/g, '')
+      .replace(/[ \t]*<Template\b[^>]*>[\s\S]*?<\/Template>[ \t]*\r?\n?/g, '')
+      .replace(/[ \t]*<Command\b[^>]*\/>[ \t]*\r?\n?/g, '')
+      .replace(/[ \t]*<Command\b[^>]*>[\s\S]*?<\/Command>[ \t]*\r?\n?/g, '');
+    return cleaned.trim() ? `<ChildObjects>${cleaned}</ChildObjects>` : '<ChildObjects/>';
+  });
+  return out;
+}
+
 function makeStubObjectXml(objType, name, srcXmlPath, childReqs, options = {}) {
   const xml = readUtf8StripBom(srcXmlPath);
   const { tag } = MD_TYPE_MAP[objType];
-  if (VERBATIM_STUB_TYPES.has(objType)) return xml;
+  if (VERBATIM_STUB_TYPES.has(objType)) return sanitizeVerbatimStubXml(xml);
 
   const headerMatch = xml.match(/^[\s\S]*?<MetaDataObject[^>]*>/);
   const tagOpenMatch = xml.match(new RegExp(`<${tag}\\s+uuid="[^"]+">`));
@@ -1012,13 +1487,14 @@ function makeStubObjectXml(objType, name, srcXmlPath, childReqs, options = {}) {
   }
 
   const absSrc = safeStr(options?.absSrc);
+  const absFallbackSrc = safeStr(options?.fallbackSrcRoot);
   const props = [
     `\t\t\t<Name>${name}</Name>`,
     `\t\t\t<Synonym/>`,
     `\t\t\t<Comment>[ONEC_STUB_DO_NOT_MERGE]</Comment>`,
   ];
   if (objType === 'DefinedType' && options?.preserveType) {
-    const typeXml = sanitizeTypeXmlForStub(extractTypeBlock(xml), absSrc);
+    const typeXml = sanitizeTypeXmlForStub(extractTypeBlock(xml), absSrc, absFallbackSrc);
     props.push(`\t\t\t${typeXml}`);
   } else if (['DefinedType', 'Constant', 'SessionParameter', 'CommonAttribute'].includes(objType)) {
     props.push('\t\t\t<Type>\n\t\t\t\t<v8:Type>xs:string</v8:Type>\n\t\t\t</Type>');
@@ -1058,7 +1534,7 @@ function makeStubObjectXml(objType, name, srcXmlPath, childReqs, options = {}) {
   }
 
   const internalInfo = internalInfoMatch ? `\t\t${internalInfoMatch[0]}\n` : '';
-  const childBlock = NO_CHILD_OBJECTS.has(objType) ? '' : buildStubChildObjectsXml(xml, childReqs, absSrc);
+  const childBlock = NO_CHILD_OBJECTS.has(objType) ? '' : buildStubChildObjectsXml(xml, childReqs, absSrc, absFallbackSrc);
   return `${headerMatch[0]}\n\t${tagOpenMatch[0]}\n${internalInfo}\t\t<Properties>\n${props.join('\n')}\n\t\t</Properties>\n${childBlock}\t</${tag}>\n</MetaDataObject>\n`;
 }
 
@@ -1198,28 +1674,50 @@ export async function buildStubCf(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const {
     srcRoot = '',
+    fallbackSrcRoot = '',
+    gitRepoDir = '',
+    gitSrcPrefix = '',
+    deletedFiles = null,
     targetObjects = [],
     outDir = '',
     taskId = '',
     ibcmdExe = '',
     ibcmdRunner = null,
     platformVersion = '8.3.27',
+    timeoutMs = 180_000,
   } = opts;
   const t0 = Date.now();
   const absSrc = resolve(safeStr(srcRoot));
-  const srcConfigXml = join(absSrc, 'Configuration.xml');
-  if (!existsSync(srcConfigXml)) {
-    return { ok: false, code: 'CONFIG_XML_NOT_FOUND', error: `Configuration.xml не найден в ${absSrc}` };
-  }
+  let absFallbackSrc = safeStr(fallbackSrcRoot).trim() ? resolve(safeStr(fallbackSrcRoot).trim()) : '';
+  const absGitRepo = safeStr(gitRepoDir).trim() ? resolve(safeStr(gitRepoDir).trim()) : '';
+  const cleanGitPrefix = safeStr(gitSrcPrefix).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const resolvedDeleted = Array.isArray(deletedFiles)
+    ? deletedFiles.filter((f) => typeof f === 'string')
+    : (absGitRepo ? detectWorkingTreeDeletedFiles(absGitRepo) : []);
+  const deletedKeySet = new Set(
+    resolvedDeleted.map((f) => {
+      const norm = f.replace(/\\/g, '/').replace(/^\/+/, '');
+      return process.platform === 'win32' ? norm.toLowerCase() : norm;
+    }),
+  );
+  const isDeletedRel = (relPath) => {
+    const norm = safeStr(relPath).replace(/\\/g, '/').replace(/^\/+/, '');
+    const withPrefix = cleanGitPrefix ? `${cleanGitPrefix}/${norm}` : norm;
+    const k1 = process.platform === 'win32' ? norm.toLowerCase() : norm;
+    const k2 = process.platform === 'win32' ? withPrefix.toLowerCase() : withPrefix;
+    return deletedKeySet.has(k1) || deletedKeySet.has(k2);
+  };
 
-  const rawTargets = Array.isArray(targetObjects) ? targetObjects.map(safeStr).filter(Boolean) : [];
-  const validTargets = [...new Set(rawTargets)].filter((ref) => {
-    const parsed = parseObjectRef(ref);
-    return Boolean(parsed && existsSync(join(absSrc, parsed.meta.dir, `${parsed.name}.xml`)));
-  }).sort();
-
-  if (validTargets.length === 0) {
-    return { ok: false, code: 'NO_VALID_TARGETS', error: 'Нет изменённых объектов метаданных 1С для сборки Stub-CF.' };
+  if (!existsSync(join(absSrc, 'Configuration.xml')) && !absFallbackSrc) {
+    const isSrcSubdir = basename(absSrc).toLowerCase() === 'src';
+    const guessRepo = isSrcSubdir ? dirname(absSrc) : absSrc;
+    const fbRepo = resolveFallbackRepoDir(guessRepo);
+    if (fbRepo) {
+      const candidate = isSrcSubdir ? join(fbRepo, 'src') : fbRepo;
+      if (existsSync(join(candidate, 'Configuration.xml'))) {
+        absFallbackSrc = candidate;
+      }
+    }
   }
 
   const outDirStr = safeStr(outDir).trim();
@@ -1230,19 +1728,79 @@ export async function buildStubCf(options = {}) {
   const workDir = join(tmpdir(), `onec-stub-cf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`);
   const xmlDir = join(workDir, 'xml');
   const dbDir = join(workDir, 'ib');
+  const ibcmdDataDir = join(workDir, 'ibcmd-data');
+  const gitCacheDir = join(workDir, '_git_src');
   mkdirSync(xmlDir, { recursive: true });
+  mkdirSync(ibcmdDataDir, { recursive: true });
   mkdirSync(outDirStr, { recursive: true });
 
+  const headReader = absGitRepo ? openGitHeadReader(absGitRepo) : null;
+  const missingInHead = new Set();
+  const resolveSrcFile = async (relPath) => {
+    const normRel = safeStr(relPath).replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normRel || isDeletedRel(normRel)) return '';
+    const p1 = join(absSrc, normRel);
+    if (existsSync(p1)) return p1;
+    if (absFallbackSrc) {
+      const p2 = join(absFallbackSrc, normRel);
+      if (existsSync(p2)) return p2;
+    }
+    if (absGitRepo && headReader) {
+      const cached = join(gitCacheDir, normRel);
+      if (existsSync(cached)) return cached;
+      if (missingInHead.has(normRel)) return '';
+      const gitPath = cleanGitPrefix ? `${cleanGitPrefix}/${normRel}` : normRel;
+      const buf = await headReader.read(gitPath);
+      if (buf !== null) {
+        mkdirSync(dirname(cached), { recursive: true });
+        writeFileSync(cached, buf);
+        return cached;
+      }
+      missingInHead.add(normRel);
+    }
+    return '';
+  };
+
   try {
-    const langDir = join(absSrc, 'Languages');
-    const languages = [];
-    if (existsSync(langDir)) {
-      for (const ent of readdirSync(langDir, { withFileTypes: true })) {
+    const srcConfigXml = await resolveSrcFile('Configuration.xml');
+    if (!srcConfigXml) {
+      return { ok: false, code: 'CONFIG_XML_NOT_FOUND', error: `Configuration.xml не найден в ${absSrc}` };
+    }
+
+    const effectiveFallback = absFallbackSrc || (absGitRepo ? gitCacheDir : '');
+    const rawTargets = Array.isArray(targetObjects) ? targetObjects.map(safeStr).filter(Boolean) : [];
+    const refExists = async (ref) => {
+      const parsed = parseObjectRef(ref);
+      return Boolean(parsed && await resolveSrcFile(`${parsed.meta.dir}/${parsed.name}.xml`));
+    };
+    const validTargets = [];
+    for (const ref of [...new Set(rawTargets)].sort()) {
+      if (await refExists(ref)) validTargets.push(ref);
+    }
+
+    if (validTargets.length === 0) {
+      return { ok: false, code: 'NO_VALID_TARGETS', error: 'Нет изменённых объектов метаданных 1С для сборки Stub-CF.' };
+    }
+
+    const langSet = new Set();
+    const scanLangDir = (d) => {
+      if (!d || !existsSync(d)) return;
+      for (const ent of readdirSync(d, { withFileTypes: true })) {
         if (ent.isFile() && ent.name.toLowerCase().endsWith('.xml')) {
-          languages.push(ent.name.replace(/\.xml$/i, ''));
+          langSet.add(ent.name.replace(/\.xml$/i, ''));
         }
       }
+    };
+    scanLangDir(join(absSrc, 'Languages'));
+    if (absFallbackSrc) scanLangDir(join(absFallbackSrc, 'Languages'));
+    if (langSet.size === 0 && absGitRepo) {
+      const gitLangPrefix = cleanGitPrefix ? `${cleanGitPrefix}/Languages` : 'Languages';
+      for (const gp of listGitHeadTree(absGitRepo, gitLangPrefix) || []) {
+        const b = basename(gp);
+        if (b.toLowerCase().endsWith('.xml')) langSet.add(b.replace(/\.xml$/i, ''));
+      }
     }
+    const languages = [...langSet].sort();
     const included = new Set([...languages.map((l) => `Language.${l}`), ...validTargets]);
     const stubs = new Set();
 
@@ -1252,16 +1810,35 @@ export async function buildStubCf(options = {}) {
       const type = ref.slice(0, idx);
       const name = ref.slice(idx + 1);
       const { dir } = MD_TYPE_MAP[type];
-      const srcXml = join(absSrc, dir, `${name}.xml`);
+      const srcXml = await resolveSrcFile(`${dir}/${name}.xml`);
+      if (!srcXml) continue;
       const dstXml = join(xmlDir, dir, `${name}.xml`);
       mkdirSync(dirname(dstXml), { recursive: true });
       copyFileSync(srcXml, dstXml);
       scannedXmls.push(dstXml);
 
+      const dstSub = join(xmlDir, dir, name);
+      const subRelPrefix = cleanGitPrefix ? `${cleanGitPrefix}/${dir}/${name}` : `${dir}/${name}`;
+      let hasSub = false;
+      if (absFallbackSrc) {
+        const fbSub = join(absFallbackSrc, dir, name);
+        if (existsSync(fbSub) && statSync(fbSub).isDirectory()) {
+          copyDirSafe(fbSub, dstSub);
+          hasSub = true;
+        }
+      } else if (absGitRepo) {
+        if (await materializeGitPrefixToDir(absGitRepo, subRelPrefix, dstSub) > 0) {
+          hasSub = true;
+        }
+      }
       const srcSub = join(absSrc, dir, name);
       if (existsSync(srcSub) && statSync(srcSub).isDirectory()) {
-        const dstSub = join(xmlDir, dir, name);
         copyDirSafe(srcSub, dstSub);
+        hasSub = true;
+      }
+      if (hasSub) {
+        applyDeletionsUnderPrefix(dstSub, subRelPrefix, resolvedDeleted);
+        if (cleanGitPrefix) applyDeletionsUnderPrefix(dstSub, `${dir}/${name}`, resolvedDeleted);
         collectXmlFiles(dstSub, scannedXmls);
       }
     }
@@ -1273,27 +1850,65 @@ export async function buildStubCf(options = {}) {
     const hierarchicalRequired = new Set();
     const metaCache = new Map();
 
+    // Re-runs synchronous analysis passes when missing sparse-worktree objects are fetched lazily from HEAD (capped at 32 passes).
+    const withHeadObjects = async (analyze) => {
+      if (absFallbackSrc || !absGitRepo) return analyze();
+      const misses = new Set();
+      gitCacheMisses.set(gitCacheDir, misses);
+      try {
+        const MAX_PASSES = 32;
+        let lastResult;
+        for (let pass = 0; pass < MAX_PASSES; pass += 1) {
+          misses.clear();
+          lastResult = analyze();
+          if (misses.size === 0) return lastResult;
+          let loaded = 0;
+          for (const rel of [...misses]) {
+            if (await resolveSrcFile(rel)) loaded += 1;
+          }
+          if (loaded === 0) return lastResult;
+          for (const [key, value] of metaCache) {
+            if (value === null) metaCache.delete(key);
+          }
+        }
+        // Final analysis pass after the last fetch so every newly fetched HEAD object is reflected.
+        misses.clear();
+        lastResult = analyze();
+        let remainingLoadable = 0;
+        for (const rel of [...misses]) {
+          if (await resolveSrcFile(rel)) remainingLoadable += 1;
+        }
+        if (remainingLoadable > 0) {
+          throw new Error(`Превышен лимит дозагрузки метаданных из git HEAD (${MAX_PASSES} проходов) — часть зависимостей не разрешена.`);
+        }
+        return lastResult;
+      } finally {
+        gitCacheMisses.delete(gitCacheDir);
+      }
+    };
+
     for (const file of scannedXmls) {
       const txt = readUtf8StripBom(file);
       const { refs, childReqs } = extractRefsFromXml(txt);
       for (const ref of refs) {
         if (included.has(ref)) continue;
-        if (objectXmlExists(absSrc, ref)) discovered.add(ref);
+        if (await refExists(ref)) discovered.add(ref);
       }
       mergeChildReqs(allChildReqs, childReqs);
 
       if (txt.includes('<DataPath>')) {
         const relFromXmlDir = relative(xmlDir, file);
         const ownerObjectRef = extractTargetObjectRefFromRelPath(relFromXmlDir) || '';
-        const dpRes = resolveFormDataPaths({
+        const dpRes = await withHeadObjects(() => resolveFormDataPaths({
           srcRoot: absSrc,
+          fallbackSrcRoot: effectiveFallback,
           formXmlText: txt,
           ownerObjectRef,
           metaCache,
-        });
+        }));
         for (const ref of dpRes.refs) {
           if (included.has(ref)) continue;
-          if (objectXmlExists(absSrc, ref)) discovered.add(ref);
+          if (await refExists(ref)) discovered.add(ref);
         }
         mergeChildReqs(allChildReqs, dpRes.childReqs);
         for (const dt of dpRes.typedDefinedTypes) typedDefinedTypes.add(dt);
@@ -1311,35 +1926,45 @@ export async function buildStubCf(options = {}) {
       if (!parsed) continue;
       const { type, name, meta } = parsed;
       const { dir } = meta;
-      const srcXml = join(absSrc, dir, `${name}.xml`);
-      if (!existsSync(srcXml)) continue;
+      const srcXml = await resolveSrcFile(`${dir}/${name}.xml`);
+      if (!srcXml) continue;
       const dstXml = join(xmlDir, dir, `${name}.xml`);
       mkdirSync(dirname(dstXml), { recursive: true });
-      const stubXml = makeStubObjectXml(type, name, srcXml, allChildReqs.get(ref), {
+      const stubXml = await withHeadObjects(() => makeStubObjectXml(type, name, srcXml, allChildReqs.get(ref), {
         absSrc,
+        fallbackSrcRoot: effectiveFallback,
         preserveType: typedDefinedTypes.has(ref),
         preserveOwners: ownersRequired.has(ref),
         preserveHierarchical: hierarchicalRequired.has(ref),
-      });
+      }));
       writeFileSync(dstXml, stubXml, 'utf8');
 
       const { refs: transitiveRefs } = extractRefsFromXml(stubXml);
       for (const depRef of [...transitiveRefs].sort()) {
         if (depRef === ref || included.has(depRef) || stubs.has(depRef) || queuedStubs.has(depRef)) continue;
-        if (objectXmlExists(absSrc, depRef)) {
+        if (await refExists(depRef)) {
           queuedStubs.add(depRef);
           stubQueue.push(depRef);
         }
       }
 
       if (type === 'CommonPicture') {
+        const dstSub = join(xmlDir, dir, name);
+        const picGitPrefix = cleanGitPrefix ? `${cleanGitPrefix}/${dir}/${name}` : `${dir}/${name}`;
+        if (absFallbackSrc) {
+          const fbSub = join(absFallbackSrc, dir, name);
+          if (existsSync(fbSub) && statSync(fbSub).isDirectory()) copyDirSafe(fbSub, dstSub);
+        } else if (absGitRepo) {
+          await materializeGitPrefixToDir(absGitRepo, picGitPrefix, dstSub);
+        }
         const srcSub = join(absSrc, dir, name);
         if (existsSync(srcSub) && statSync(srcSub).isDirectory()) {
-          copyDirSafe(srcSub, join(xmlDir, dir, name));
+          copyDirSafe(srcSub, dstSub);
         }
+        applyDeletionsUnderPrefix(dstSub, picGitPrefix, resolvedDeleted);
       } else {
-        const srcPredef = join(absSrc, dir, name, 'Ext', 'Predefined.xml');
-        if (existsSync(srcPredef)) {
+        const srcPredef = await resolveSrcFile(`${dir}/${name}/Ext/Predefined.xml`);
+        if (srcPredef) {
           const dstPredef = join(xmlDir, dir, name, 'Ext', 'Predefined.xml');
           mkdirSync(dirname(dstPredef), { recursive: true });
           copyFileSync(srcPredef, dstPredef);
@@ -1350,7 +1975,8 @@ export async function buildStubCf(options = {}) {
     }
 
     for (const lang of languages) {
-      const srcLang = join(langDir, `${lang}.xml`);
+      const srcLang = await resolveSrcFile(`Languages/${lang}.xml`);
+      if (!srcLang) continue;
       const dstLang = join(xmlDir, 'Languages', `${lang}.xml`);
       mkdirSync(dirname(dstLang), { recursive: true });
       copyFileSync(srcLang, dstLang);
@@ -1366,17 +1992,24 @@ export async function buildStubCf(options = {}) {
     const cfFileName = safePrefix ? `${safePrefix}-delta.cf` : 'delta.cf';
     const mergeFileName = safePrefix ? `${safePrefix}-merge-settings.xml` : 'merge-settings.xml';
     const cfPath = join(outDirStr, cfFileName);
-    const createRes = await execIbcmd(ibcmdExe, ['infobase', 'create', `--db-path=${dbDir}`], { ibcmdRunner });
+    const createRes = await execIbcmd(ibcmdExe, ['infobase', 'create', `--db-path=${dbDir}`, `--data=${ibcmdDataDir}`], { ibcmdRunner, timeoutMs });
     if (!createRes.ok) {
       return { ok: false, code: 'IBCMD_CREATE_FAILED', durationMs: Date.now() - t0, error: (createRes.stderr || createRes.stdout).trim().slice(0, 600) };
     }
-    const importRes = await execIbcmd(ibcmdExe, ['config', 'import', `--db-path=${dbDir}`, xmlDir], { ibcmdRunner });
+    const importRes = await execIbcmd(ibcmdExe, ['config', 'import', `--db-path=${dbDir}`, `--data=${ibcmdDataDir}`, xmlDir], { ibcmdRunner, timeoutMs });
     if (!importRes.ok) {
       return { ok: false, code: 'IBCMD_IMPORT_FAILED', durationMs: Date.now() - t0, error: (importRes.stderr || importRes.stdout).trim().slice(0, 600) };
     }
-    const saveRes = await execIbcmd(ibcmdExe, ['config', 'save', `--db-path=${dbDir}`, cfPath], { ibcmdRunner });
-    if (!saveRes.ok || !existsSync(cfPath)) {
-      return { ok: false, code: 'IBCMD_SAVE_FAILED', durationMs: Date.now() - t0, error: (saveRes.stderr || saveRes.stdout || `${cfFileName} не создан`).trim().slice(0, 600) };
+    const cfBefore = snapshotBuildOutput(cfPath);
+    const saveRes = await execIbcmd(ibcmdExe, ['config', 'save', `--db-path=${dbDir}`, `--data=${ibcmdDataDir}`, cfPath], { ibcmdRunner, timeoutMs });
+    const cfCheck = saveRes.ok ? inspectBuildOutput(cfPath, cfBefore) : { ok: false, error: '' };
+    if (!saveRes.ok || !cfCheck.ok) {
+      return {
+        ok: false,
+        code: 'IBCMD_SAVE_FAILED',
+        durationMs: Date.now() - t0,
+        error: (saveRes.stderr || saveRes.stdout || cfCheck.error || `${cfFileName} не создан`).trim().slice(0, 600),
+      };
     }
 
     const mergeSettingsPath = join(outDirStr, mergeFileName);
@@ -1391,14 +2024,17 @@ export async function buildStubCf(options = {}) {
       kind: 'stub_cf',
       cfPath,
       mergeSettingsPath,
-      cfSizeBytes: statSync(cfPath).size,
+      cfSizeBytes: cfCheck.sizeBytes,
       sha256: await sha256File(cfPath),
       targets: validTargets,
       stubs: [...stubs].sort(),
       stubsCount: stubs.size,
       durationMs: Date.now() - t0,
     };
+  } catch (err) {
+    return { ok: false, code: 'STUB_CF_FAILED', durationMs: Date.now() - t0, error: safeStr(err?.message || String(err)).slice(0, 600) };
   } finally {
+    await headReader?.close?.();
     safeRmDir(workDir);
   }
 }
@@ -1408,62 +2044,156 @@ export async function buildStubCf(options = {}) {
  */
 export async function buildExtensionCfe({
   extRoot,
+  fallbackExtRoot = '',
+  gitRepoDir = '',
+  gitExtPrefix = '',
+  deletedFiles = null,
   extName,
   namePrefix,
   outDir,
   ibcmdExe = '',
   ibcmdRunner = null,
+  timeoutMs = 180_000,
 } = {}) {
   const t0 = Date.now();
   const absExt = resolve(String(extRoot || ''));
-  const cfgPath = join(absExt, 'Configuration.xml');
-  if (!existsSync(cfgPath)) {
+  const absFallbackExt = safeStr(fallbackExtRoot).trim() ? resolve(safeStr(fallbackExtRoot).trim()) : '';
+  const absGitRepo = safeStr(gitRepoDir).trim() ? resolve(safeStr(gitRepoDir).trim()) : '';
+  const cleanGitExtPrefix = safeStr(gitExtPrefix).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const resolvedDeleted = Array.isArray(deletedFiles)
+    ? deletedFiles.filter((f) => typeof f === 'string')
+    : (absGitRepo ? detectWorkingTreeDeletedFiles(absGitRepo) : []);
+
+  const hasDirectCfg = existsSync(join(absExt, 'Configuration.xml'));
+  const hasFallbackCfg = Boolean(absFallbackExt && existsSync(join(absFallbackExt, 'Configuration.xml')));
+  const headCfgXml = (!hasDirectCfg && !hasFallbackCfg && absGitRepo)
+    ? readGitHeadFile(absGitRepo, cleanGitExtPrefix ? `${cleanGitExtPrefix}/Configuration.xml` : 'Configuration.xml')
+    : null;
+
+  if (!hasDirectCfg && !hasFallbackCfg && headCfgXml === null) {
     return { ok: false, code: 'EXT_CONFIG_XML_NOT_FOUND', error: `Configuration.xml расширения не найден в ${absExt}` };
   }
 
-  const meta = parseExtensionConfigMeta(cfgPath);
+  const meta = hasDirectCfg
+    ? parseExtensionConfigMeta(join(absExt, 'Configuration.xml'))
+    : (hasFallbackCfg
+      ? parseExtensionConfigMeta(join(absFallbackExt, 'Configuration.xml'))
+      : parseExtensionConfigMetaFromXml(headCfgXml));
   const resolvedName = String(extName || meta?.name || '').trim();
   const resolvedPrefix = String(namePrefix || meta?.namePrefix || `${resolvedName}_`).trim();
   if (!resolvedName) {
-    return { ok: false, code: 'EXT_NAME_MISSING', error: `Не удалось определить имя расширения в ${cfgPath}` };
+    return { ok: false, code: 'EXT_NAME_MISSING', error: `Не удалось определить имя расширения в ${absExt}` };
   }
 
   const workDir = join(tmpdir(), `onec-cfe-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`);
   const dbDir = join(workDir, 'ib');
+  const ibcmdDataDir = join(workDir, 'ibcmd-data');
   mkdirSync(workDir, { recursive: true });
+  mkdirSync(ibcmdDataDir, { recursive: true });
   mkdirSync(outDir, { recursive: true });
 
   try {
+    let importExtDir = absExt;
+    const needsOverlayStaging = !hasDirectCfg
+      || Boolean(absFallbackExt && !sameFsPath(absFallbackExt, absExt))
+      || Boolean(absGitRepo);
+    if (needsOverlayStaging) {
+      const stagedExtDir = join(workDir, 'ext-src');
+      mkdirSync(stagedExtDir, { recursive: true });
+      const headFiles = absGitRepo ? listGitHeadTree(absGitRepo, cleanGitExtPrefix) : null;
+      if (absGitRepo && !Array.isArray(headFiles)) {
+        throw new Error(`Не удалось перечислить файлы git HEAD (${cleanGitExtPrefix || '.'}) в ${absGitRepo}`);
+      }
+      const delKeys = new Set(
+        resolvedDeleted.map((f) => {
+          const n = f.replace(/\\/g, '/').replace(/^\/+/, '');
+          return process.platform === 'win32' ? n.toLowerCase() : n;
+        }),
+      );
+      const prefixSlash = cleanGitExtPrefix ? `${cleanGitExtPrefix.toLowerCase()}/` : '';
+      const collectMissingHeadItems = () => {
+        if (!Array.isArray(headFiles)) return [];
+        const missing = [];
+        for (const gp of headFiles) {
+          const key = process.platform === 'win32' ? gp.toLowerCase() : gp;
+          if (delKeys.has(key)) continue;
+          const rel = prefixSlash
+            ? (gp.toLowerCase().startsWith(prefixSlash) ? gp.slice(prefixSlash.length) : '')
+            : gp;
+          if (rel && !isRegularFile(join(stagedExtDir, rel))) {
+            missing.push({ gitPath: gp, rel, dst: join(stagedExtDir, rel) });
+          }
+        }
+        return missing;
+      };
+      if (hasFallbackCfg) {
+        copyDirSafe(absFallbackExt, stagedExtDir);
+        // Backfill any tracked HEAD files missing from a sparse/partial fallback directory.
+        const missingItems = collectMissingHeadItems();
+        if (missingItems.length > 0) {
+          await extractGitHeadFiles(absGitRepo, missingItems);
+        }
+      } else if (absGitRepo) {
+        await materializeGitPrefixToDir(absGitRepo, cleanGitExtPrefix, stagedExtDir);
+      }
+      if (existsSync(absExt) && statSync(absExt).isDirectory()) {
+        copyDirSafe(absExt, stagedExtDir);
+      }
+      applyDeletionsUnderPrefix(stagedExtDir, cleanGitExtPrefix, resolvedDeleted);
+      // Verify final staged tree completeness against HEAD minus intentional deletions before invoking ibcmd.
+      if (absGitRepo) {
+        const missingFinal = collectMissingHeadItems();
+        if (missingFinal.length > 0) {
+          return {
+            ok: false,
+            code: 'EXT_INCOMPLETE_STAGING',
+            extensionName: resolvedName,
+            durationMs: Date.now() - t0,
+            error: `Неполная сборка исходников расширения «${resolvedName}»: отсутствуют файлы из git HEAD (${missingFinal.length}): ${missingFinal.slice(0, 5).map((m) => m.rel).join(', ')}`,
+          };
+        }
+      }
+      importExtDir = stagedExtDir;
+    }
+
     const safeFileName = resolvedName.replace(/[<>:"/\\|?*]+/g, '_');
     const cfePath = join(outDir, `${safeFileName}.cfe`);
 
-    const createRes = await execIbcmd(ibcmdExe, ['infobase', 'create', `--db-path=${dbDir}`], { ibcmdRunner });
+    const createRes = await execIbcmd(ibcmdExe, ['infobase', 'create', `--db-path=${dbDir}`, `--data=${ibcmdDataDir}`], { ibcmdRunner, timeoutMs });
     if (!createRes.ok) {
       return { ok: false, code: 'IBCMD_CREATE_FAILED', extensionName: resolvedName, durationMs: Date.now() - t0, error: (createRes.stderr || createRes.stdout).trim().slice(0, 600) };
     }
     const extCreateRes = await execIbcmd(
       ibcmdExe,
-      ['extension', 'create', `--db-path=${dbDir}`, `--name=${resolvedName}`, `--name-prefix=${resolvedPrefix}`],
-      { ibcmdRunner },
+      ['extension', 'create', `--db-path=${dbDir}`, `--data=${ibcmdDataDir}`, `--name=${resolvedName}`, `--name-prefix=${resolvedPrefix}`],
+      { ibcmdRunner, timeoutMs },
     );
     if (!extCreateRes.ok) {
       return { ok: false, code: 'IBCMD_EXT_CREATE_FAILED', extensionName: resolvedName, durationMs: Date.now() - t0, error: (extCreateRes.stderr || extCreateRes.stdout).trim().slice(0, 600) };
     }
     const importRes = await execIbcmd(
       ibcmdExe,
-      ['config', 'import', `--db-path=${dbDir}`, `--extension=${resolvedName}`, absExt],
-      { ibcmdRunner },
+      ['config', 'import', `--db-path=${dbDir}`, `--data=${ibcmdDataDir}`, `--extension=${resolvedName}`, importExtDir],
+      { ibcmdRunner, timeoutMs },
     );
     if (!importRes.ok) {
       return { ok: false, code: 'IBCMD_EXT_IMPORT_FAILED', extensionName: resolvedName, durationMs: Date.now() - t0, error: (importRes.stderr || importRes.stdout).trim().slice(0, 600) };
     }
+    const cfeBefore = snapshotBuildOutput(cfePath);
     const saveRes = await execIbcmd(
       ibcmdExe,
-      ['config', 'save', `--db-path=${dbDir}`, `--extension=${resolvedName}`, cfePath],
-      { ibcmdRunner },
+      ['config', 'save', `--db-path=${dbDir}`, `--data=${ibcmdDataDir}`, `--extension=${resolvedName}`, cfePath],
+      { ibcmdRunner, timeoutMs },
     );
-    if (!saveRes.ok || !existsSync(cfePath)) {
-      return { ok: false, code: 'IBCMD_EXT_SAVE_FAILED', extensionName: resolvedName, durationMs: Date.now() - t0, error: (saveRes.stderr || saveRes.stdout || `${safeFileName}.cfe не создан`).trim().slice(0, 600) };
+    const cfeCheck = saveRes.ok ? inspectBuildOutput(cfePath, cfeBefore) : { ok: false, error: '' };
+    if (!saveRes.ok || !cfeCheck.ok) {
+      return {
+        ok: false,
+        code: 'IBCMD_EXT_SAVE_FAILED',
+        extensionName: resolvedName,
+        durationMs: Date.now() - t0,
+        error: (saveRes.stderr || saveRes.stdout || cfeCheck.error || `${safeFileName}.cfe не создан`).trim().slice(0, 600),
+      };
     }
 
     return {
@@ -1471,10 +2201,12 @@ export async function buildExtensionCfe({
       kind: 'cfe',
       extensionName: resolvedName,
       cfePath,
-      cfeSizeBytes: statSync(cfePath).size,
+      cfeSizeBytes: cfeCheck.sizeBytes,
       sha256: await sha256File(cfePath),
       durationMs: Date.now() - t0,
     };
+  } catch (err) {
+    return { ok: false, code: 'CFE_BUILD_FAILED', extensionName: resolvedName, durationMs: Date.now() - t0, error: safeStr(err?.message || String(err)).slice(0, 600) };
   } finally {
     safeRmDir(workDir);
   }
@@ -1486,7 +2218,10 @@ export async function buildExtensionCfe({
  */
 export async function buildBinaryArtifactsForGitBuild({
   repoDir,
+  fallbackRepoDir = '',
+  baseRepoDir = '',
   changedFiles = [],
+  deletedFiles = null,
   artifactDir,
   buildDir = '',
   taskId = '',
@@ -1499,12 +2234,31 @@ export async function buildBinaryArtifactsForGitBuild({
     return { attempted: false, skippedReason: 'disabled_by_setting', artifacts: [], warnings: [], scopes: null };
   }
 
-  const scopes = detectChangedScopes(repoDir, changedFiles);
+  const resolvedDeleted = Array.isArray(deletedFiles)
+    ? deletedFiles.filter((f) => typeof f === 'string')
+    : detectWorkingTreeDeletedFiles(repoDir);
+
+  const scopes = detectChangedScopes(repoDir, changedFiles, {
+    fallbackRepoDir: fallbackRepoDir || baseRepoDir || '',
+  });
   const hasMainTargets = Boolean(scopes.mainConfig && scopes.mainConfig.objects.length > 0);
   const hasExtensions = scopes.extensions.some((e) => e.hasConfigurationXml);
 
   if (!hasMainTargets && !hasExtensions) {
-    return { attempted: false, skippedReason: 'no_1c_metadata_targets', artifacts: [], warnings: [], scopes };
+    const fileCount = Array.isArray(changedFiles) ? changedFiles.length : 0;
+    const missingExtCfg = scopes.extensions.filter((e) => !e.hasConfigurationXml).map((e) => e.dirName);
+    const reasonDetail = missingExtCfg.length > 0
+      ? `для расширений (${missingExtCfg.join(', ')}) не найден Configuration.xml`
+      : (!scopes.mainConfig
+        ? 'Configuration.xml основной конфигурации и расширений не обнаружен или изменённые файлы не относятся к объектам метаданных 1С'
+        : 'среди изменённых файлов нет объектов метаданных 1С (Catalogs/Documents/CommonModules и др.)');
+    return {
+      attempted: false,
+      skippedReason: 'no_1c_metadata_targets',
+      artifacts: [],
+      warnings: [`Сборка delta.cf/.cfe пропущена (no_1c_metadata_targets, изменённых файлов: ${fileCount}): ${reasonDetail}. Сохранён xml-delta/ + changes.patch.`],
+      scopes,
+    };
   }
 
   const hasIbcmd = Boolean(typeof ibcmdRunner === 'function' || (ibcmdExe && existsSync(ibcmdExe)));
@@ -1525,6 +2279,10 @@ export async function buildBinaryArtifactsForGitBuild({
   if (hasMainTargets) {
     const res = await buildStubCf({
       srcRoot: scopes.mainConfig.srcRoot,
+      fallbackSrcRoot: scopes.mainConfig.fallbackSrcRoot || '',
+      gitRepoDir: scopes.mainConfig.gitRepoDir || '',
+      gitSrcPrefix: scopes.mainConfig.gitSrcPrefix || '',
+      deletedFiles: resolvedDeleted,
       targetObjects: scopes.mainConfig.objects,
       outDir: artifactDir,
       taskId,
@@ -1555,6 +2313,10 @@ export async function buildBinaryArtifactsForGitBuild({
     }
     const res = await buildExtensionCfe({
       extRoot: ext.rootDir,
+      fallbackExtRoot: ext.fallbackRootDir || '',
+      gitRepoDir: ext.gitRepoDir || '',
+      gitExtPrefix: ext.gitExtPrefix || '',
+      deletedFiles: resolvedDeleted,
       extName: ext.name,
       namePrefix: ext.namePrefix,
       outDir: artifactDir,

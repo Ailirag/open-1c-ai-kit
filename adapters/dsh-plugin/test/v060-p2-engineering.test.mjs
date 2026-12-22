@@ -666,8 +666,8 @@ test('v0.6.0 vanessa-runner: zero OS auto-clicker, ZIP extraction, conf.cfg chec
 // ============================================================================
 // 6. index.js integration: 13 tools, code-links section, opt-in engineeringCycle, Vanessa opt-in, CR guard
 // ============================================================================
-test('v0.6.0 index.js integration: version 0.6.0, 13 tools, code-links section, opt-in engineeringCycle & CR guard', async () => {
-  assert.equal(PLUGIN_VERSION, '0.6.0');
+test('v0.6.0 index.js integration: version 0.6.x, 13 tools, code-links section, opt-in engineeringCycle & CR guard', async () => {
+  assert.match(PLUGIN_VERSION, /^0\.6\.\d+$/);
   const dir = makeTmpDir('open1c-idx-');
   const cleanups = [];
   const tools = new Map();

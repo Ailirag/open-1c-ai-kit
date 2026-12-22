@@ -304,6 +304,41 @@ export function testStandLabel(stand, isBaseB = false) {
   return isBaseB ? `Базу Б ${standAddress(stand)}` : `тестовую базу «${stand?.name || stand?.id}» (${standAddress(stand)})`;
 }
 
+/** Format 1cv8 arguments for diagnostics with `/P`, `/UC`, and `Pwd=` values masked. */
+export function mask1cArgsForLog(args = []) {
+  const out = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const a = String(args[i] ?? '');
+    if (/^\/(?:P|UC)$/i.test(a) && i + 1 < args.length) {
+      out.push(a, '***');
+      i += 1;
+      continue;
+    }
+    const maskedInline = a
+      .replace(/^(\/(?:P|UC))(.+)$/i, '$1***')
+      .replace(/(\b(?:Pwd|Password)\s*=\s*)(?:"(?:[^"]|"")*"|'[^']*'|[^;\s]+)/gi, '$1***');
+    out.push(maskedInline);
+  }
+  return out.map((a) => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '""')}"` : a)).join(' ');
+}
+
+/**
+ * Human-readable diagnostic for a failed extension load + `/UpdateDBCfg` step:
+ * identifies which of the two Designer runs failed, includes the 1C `/Out` log and redacted CLI args.
+ */
+export function describe1cStepFailure(res = {}, extName = '') {
+  const loadCmd = String(res.loadCommand || '/LoadCfg').trim() || '/LoadCfg';
+  const which = res.phaseDetail === 'UpdateDBCfg'
+    ? `второй запуск (/UpdateDBCfg -Extension ${extName}) после успешной загрузки ${loadCmd}`
+    : `запуск загрузки (${loadCmd} -Extension ${extName})`;
+  const log = String(res.log || res.error || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+  const cmd = res.args ? ` Командная строка: ${res.args}.` : '';
+  const hint = /параметр\S* командной строки|command line/i.test(log)
+    ? ' Конфигуратор не принял параметры: проверьте путь к .cfe/каталогу XML, имя расширения, адрес базы и версию платформы (8.3.27+ для -Extension у /UpdateDBCfg).'
+    : '';
+  return `Конфигуратор вернул код ${res.exitCode}${res.timedOut ? ' (таймаут)' : ''} — упал ${which}.${log ? ` Журнал 1С: ${log}.` : ''}${cmd}${hint}`;
+}
+
 /** Build 1cv8 connection arguments (without launch mode). */
 export function buildConnectionArgs(stand, { password = '' } = {}) {
   const args = [];
@@ -576,7 +611,16 @@ export async function runYaxunitTests({
       cleanup();
       let fullLog = '';
       try { if (existsSync(outFile)) fullLog = decodeLog(readFileSync(outFile)).trim(); } catch { /* ignore */ }
-      resolveStep({ step: label, ok: !timedOut && code === 0, exitCode: code, timedOut, log: fullLog.slice(0, 4000), fullLog });
+      const failed = timedOut || code !== 0;
+      resolveStep({
+        step: label,
+        ok: !timedOut && code === 0,
+        exitCode: code,
+        timedOut,
+        log: fullLog.slice(0, 4000),
+        fullLog,
+        ...(failed ? { args: mask1cArgsForLog(fullArgs) } : {}),
+      });
     });
   });
 
@@ -675,11 +719,12 @@ export async function runYaxunitTests({
   };
 
   const loadExtensionAndUpdate = async (loadArgs, extName, label) => {
+    const loadCommand = String(loadArgs?.[0] || '/LoadCfg');
     const load = await run1c(['DESIGNER', ...conn, ...loadArgs], label);
-    if (!load.ok) return load;
+    if (!load.ok) return { ...load, loadCommand };
     const upd = await run1c(['DESIGNER', ...conn, '/UpdateDBCfg', '-Extension', extName], `${label}-update`);
-    if (!upd.ok) return { ...upd, step: label, phaseDetail: 'UpdateDBCfg' };
-    return { ...load, log: [load.log, upd.log].filter(Boolean).join('\n').slice(0, 4000) };
+    if (!upd.ok) return { ...upd, step: label, phaseDetail: 'UpdateDBCfg', loadCommand };
+    return { ...load, loadCommand, log: [load.log, upd.log].filter(Boolean).join('\n').slice(0, 4000) };
   };
 
   const fixFlagsInFileDb = async (ibcmdPath, dbPath, names, labelPrefix) => {
@@ -751,9 +796,9 @@ export async function runYaxunitTests({
     }
     const loadRes = await loadExtensionAndUpdate(['/LoadCfg', cfe.path, '-Extension', yaxName], yaxName, 'install-yaxunit');
     const info = { cfePath: cfe.path, cfeVersion: cfe.version || '', cfeSource: cfe.source, cfeSha256: cfe.sha256 || '', cfeSha256Verified: cfe.sha256Verified === true };
-    steps.push({ ...loadRes, command: `LoadCfg ${basename(cfe.path)} -Extension ${yaxName} + UpdateDBCfg -Extension ${yaxName}`, ...info });
+    steps.push({ ...loadRes, command: `1) DESIGNER /LoadCfg ${basename(cfe.path)} -Extension ${yaxName}; 2) отдельный запуск DESIGNER /UpdateDBCfg -Extension ${yaxName}`, ...info });
     if (!loadRes.ok) {
-      return { ok: false, error: `Не удалось установить YAxUnit (${basename(cfe.path)}) в ${testStandLabel(stand, isBaseB)}: код ${loadRes.exitCode}.`, info };
+      return { ok: false, error: `Не удалось установить YAxUnit (${basename(cfe.path)}) в ${testStandLabel(stand, isBaseB)}: ${describe1cStepFailure(loadRes, yaxName)}`, info };
     }
     const safe = await disableYaxunitSafeMode(yaxName);
     if (!safe.ok) {
@@ -880,9 +925,9 @@ export async function runYaxunitTests({
       if (loadTestsFrom) {
         const extName = testsExtName;
         const loadRes = await loadExtensionAndUpdate(['/LoadConfigFromFiles', resolve(loadTestsFrom), '-Extension', extName], extName, 'load-tests');
-        steps.push({ ...loadRes, command: `LoadConfigFromFiles -Extension ${extName} + UpdateDBCfg` });
+        steps.push({ ...loadRes, command: `1) DESIGNER /LoadConfigFromFiles -Extension ${extName}; 2) отдельный запуск DESIGNER /UpdateDBCfg -Extension ${extName}` });
         if (!loadRes.ok) {
-          return { ok: false, phase: 'load_tests', error: `Не удалось загрузить тестовое расширение «${extName}» в базу.`, steps };
+          return { ok: false, phase: 'load_tests', error: `Не удалось загрузить тестовое расширение «${extName}» в базу: ${describe1cStepFailure(loadRes, extName)}`, steps };
         }
         const known = listedExtensions;
         if (!useCom && (known === null || !known.some((n) => n.toLowerCase() === extName.toLowerCase()))) pendingFlags.add(extName);
@@ -986,7 +1031,10 @@ export async function runYaxunitTests({
   };
 
   if (willMutateInfobase) {
-    return withInfobaseWriteLock(stand, executeBody, deps.lockRoot ? { lockRoot: deps.lockRoot } : {});
+    return withInfobaseWriteLock(stand, executeBody, {
+      ...(deps.lockRoot ? { lockRoot: deps.lockRoot } : {}),
+      op: 'onec_run_tests (YAxUnit/тесты)',
+    });
   }
   return executeBody();
 }

@@ -21,6 +21,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 
 import { authorizeStandWrite, withInfobaseWriteLock } from './infobase-lock.js';
+import { expandFormBundleRelPaths, isServiceDumpFile, validateGitBuildManifest } from './git-build-manager.js';
 import { checkDiskHeadroom } from './sandbox-hardening.js';
 import { detectChangedScopes } from './stub-cf-builder.js';
 import { buildConnectionArgs } from './yaxunit-runner.js';
@@ -33,7 +34,10 @@ const DELETED_SCHEMA_TAG_RE = /^-\s*<(Attribute|TabularSection|Dimension|Resourc
  * Blocks Configuration.xml edits, deleted files, and deleted schema tags (restructuring risk).
  */
 export function inspectPartialApplySafety({ changedFiles = [], changesPatch = '', repoDir = '' } = {}) {
-  const normFiles = changedFiles.map((f) => String(f || '').replace(/\\/g, '/').replace(/^\/+/, '')).filter(Boolean);
+  const normFiles = (Array.isArray(changedFiles) ? changedFiles : [])
+    .filter((f) => typeof f === 'string')
+    .map((f) => f.replace(/\\/g, '/').replace(/^\/+/, ''))
+    .filter(Boolean);
   const mainFiles = normFiles.filter((f) => !/^extensions\//i.test(f));
 
   if (mainFiles.some((f) => /^(?:src\/)?Configuration\.xml$/i.test(f))) {
@@ -45,7 +49,7 @@ export function inspectPartialApplySafety({ changedFiles = [], changesPatch = ''
   }
 
   if (repoDir) {
-    const missing = mainFiles.filter((f) => !existsSync(join(repoDir, f)));
+    const missing = mainFiles.filter((f) => !isServiceDumpFile(f) && !existsSync(join(repoDir, f)));
     if (missing.length > 0) {
       return {
         safe: false,
@@ -214,12 +218,15 @@ export async function applyPartialChangesToStand({
   const auth = authorizeStandWrite(stand, { action: 'partial_load' });
   if (!auth.ok) return auth;
 
+  const manifestCheck = validateGitBuildManifest(manifest);
+  if (!manifestCheck.ok) return manifestCheck;
+
   const normDir = (p) => {
-    const clean = String(p || '').trim();
+    const clean = typeof p === 'string' ? p.trim() : '';
     return clean ? resolve(clean).replace(/[\\/]+$/, '').toLowerCase() : '';
   };
   if (expectedRepoDir) {
-    const manifestRepo = String(manifest?.source?.repoDir || '').trim();
+    const manifestRepo = typeof manifest?.source?.repoDir === 'string' ? manifest.source.repoDir.trim() : '';
     if (!manifestRepo || normDir(expectedRepoDir) !== normDir(manifestRepo)) {
       return {
         ok: false,
@@ -246,9 +253,24 @@ export async function applyPartialChangesToStand({
   const disk = checkDiskHeadroom([{ label: 'TEMP', path: tmpdir(), minFreeGb: 2 }], { statfsImpl });
   if (!disk.ok) return { ok: false, code: disk.code, error: disk.error };
 
-  const changedFiles = Array.isArray(manifest?.changedFiles) ? manifest.changedFiles : [];
-  if (changedFiles.length === 0) {
+  const rawChangedFiles = Array.isArray(manifest?.changedFiles) ? manifest.changedFiles : [];
+  if (rawChangedFiles.length === 0) {
     return { ok: false, code: 'NO_CHANGES', error: 'В манифесте сборки нет изменённых файлов для загрузки.' };
+  }
+  // Filter service dump files (e.g. ConfigDumpInfo.xml) before scope detection and Designer -listFile.
+  const changedFiles = rawChangedFiles.filter((f) => !isServiceDumpFile(f));
+  if (changedFiles.length === 0) {
+    return {
+      ok: false,
+      code: 'NOTHING_APPLIED',
+      standId: stand.id,
+      buildDir,
+      loadedFilesCount: 0,
+      dbUpdated: false,
+      testsReady: false,
+      steps: [],
+      error: 'В манифесте сборки содержатся только служебные файлы (ConfigDumpInfo.xml), не подлежащие частичной загрузке.',
+    };
   }
 
   const patchPath = buildDir ? join(buildDir, 'changes.patch') : '';
@@ -310,7 +332,7 @@ export async function applyPartialChangesToStand({
   }
 
   const confirmedFullSnapshots = Array.isArray(manifest?.fullExtensionSnapshots)
-    ? new Set(manifest.fullExtensionSnapshots.map(String))
+    ? new Set(manifest.fullExtensionSnapshots.filter((x) => typeof x === 'string'))
     : new Set();
   for (const ext of scopes.extensions) {
     if (!confirmedFullSnapshots.has(ext.dirName)) {
@@ -373,18 +395,34 @@ export async function applyPartialChangesToStand({
     verifiedBytes.set(normRel, readRes.buf);
   };
 
+  const confirmedDeleted = new Set(
+    (Array.isArray(manifest?.deletedFiles) ? manifest.deletedFiles : [])
+      .filter((f) => typeof f === 'string')
+      .map((f) => {
+        const norm = f.replace(/\\/g, '/').replace(/^\/+/, '');
+        return process.platform === 'win32' ? norm.toLowerCase() : norm;
+      }),
+  );
+  const isDeletedInManifest = (relPath) => {
+    const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!norm) return false;
+    return confirmedDeleted.has(process.platform === 'win32' ? norm.toLowerCase() : norm);
+  };
+
   // 2. Manifest -> Disk: every file recorded in manifest.fileHashes (including all unchanged files of full extension snapshots) MUST exist as a regular file and match SHA-256.
   for (const relKey of hashKeys) {
     verifySnapshotFile(relKey);
   }
-  // 3. Scope -> Manifest/Disk: every changed mainConfig and extension file MUST exist and be covered by manifest.fileHashes.
+  // 3. Scope -> Manifest/Disk: every non-deleted changed mainConfig and extension file MUST exist and be covered by manifest.fileHashes.
   if (scopes.mainConfig && scopes.mainConfig.files.length > 0) {
     for (const f of scopes.mainConfig.files) {
+      if (isDeletedInManifest(f)) continue;
       verifySnapshotFile(f);
     }
   }
   for (const ext of scopes.extensions) {
     for (const f of ext.files || []) {
+      if (isDeletedInManifest(f)) continue;
       verifySnapshotFile(f);
     }
   }
@@ -477,10 +515,17 @@ export async function applyPartialChangesToStand({
       }
 
       if (scopes.mainConfig && scopes.mainConfig.files.length > 0) {
-        const hasSrcPrefix = scopes.mainConfig.files.every((f) => /^src\//i.test(f));
+        const nonServiceFiles = scopes.mainConfig.files.filter((f) => !isServiceDumpFile(f) && !isDeletedInManifest(f));
+        const hasSrcPrefix = nonServiceFiles.length > 0 && nonServiceFiles.every((f) => /^src\//i.test(f));
         const deltaSrcDir = hasSrcPrefix ? join(verifiedDeltaRoot, 'src') : verifiedDeltaRoot;
-        const relFiles = scopes.mainConfig.files
-          .map((f) => (hasSrcPrefix ? f.slice(4) : f));
+        const baseRelFiles = nonServiceFiles
+          .map((f) => (hasSrcPrefix ? f.slice(4) : f))
+          .filter((rel) => !isServiceDumpFile(rel) && existsSync(join(deltaSrcDir, rel)));
+        // Expand complete form bundles strictly from the isolated verified-delta staging dir so 1C never zeroes form modules.
+        const relFiles = expandFormBundleRelPaths(baseRelFiles, [deltaSrcDir])
+          .filter((rel) => !isServiceDumpFile(rel) && existsSync(join(deltaSrcDir, rel)));
+        const baseSet = new Set(baseRelFiles.map((r) => (process.platform === 'win32' ? r.toLowerCase() : r)));
+        const formCompanionFiles = relFiles.filter((r) => !baseSet.has(process.platform === 'win32' ? r.toLowerCase() : r));
 
         if (relFiles.length > 0) {
           const listFile = join(workTmp, 'files-list.txt');
@@ -495,6 +540,7 @@ export async function applyPartialChangesToStand({
             ...(doUpdateDb ? ['/UpdateDBCfg'] : []),
             '/Out', logFile,
             '/DisableStartupDialogs',
+            '/DisableStartupMessages',
           ];
           const t0 = Date.now();
           const res = await runDesignerProcess(exePath, args, { spawnFn, timeoutMs });
@@ -502,6 +548,7 @@ export async function applyPartialChangesToStand({
           steps.push({
             scope: 'main_config',
             filesCount: relFiles.length,
+            ...(formCompanionFiles.length ? { formCompanionFiles } : {}),
             updatedDb: doUpdateDb,
             ok: res.ok,
             exitCode: res.exitCode,
@@ -538,6 +585,7 @@ export async function applyPartialChangesToStand({
           ...(doUpdateDb ? ['/UpdateDBCfg', '-Extension', ext.name] : []),
           '/Out', logFile,
           '/DisableStartupDialogs',
+          '/DisableStartupMessages',
         ];
         const t0 = Date.now();
         const res = await runDesignerProcess(exePath, args, { spawnFn, timeoutMs });
@@ -597,5 +645,5 @@ export async function applyPartialChangesToStand({
     } finally {
       try { rmSync(workTmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 }); } catch { /* ignore */ }
     }
-  }, { lockRoot });
+  }, { lockRoot, op: 'onec_git_build apply_partial' });
 }

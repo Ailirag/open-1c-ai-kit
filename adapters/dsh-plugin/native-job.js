@@ -106,8 +106,10 @@ export function startNativeDshJob(jobsSvc, {
       const done = work$.then(
         (text) => {
           const result = String(text ?? '');
+          // DSH core delivers `result` once (in push notification); duplicating the first line into `detail`
+          // ensures failure reasons remain visible in `job_list` / `job_output`.
           return isFailure(result)
-            ? { status: 'completed', exitCode: 1, result }
+            ? { status: 'completed', exitCode: 1, detail: result.split(/\r?\n/)[0].slice(0, 300), result }
             : { status: 'completed', exitCode: 0, result };
         },
         (err) => {

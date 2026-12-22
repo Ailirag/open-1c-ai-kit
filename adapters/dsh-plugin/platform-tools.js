@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { inspectBuildOutput, snapshotBuildOutput } from './build-output-check.js';
 import { writeLockedFile } from './file-acl.js';
 import { withInfobaseWriteLock } from './infobase-lock.js';
 
@@ -697,6 +698,9 @@ export async function build1cExternalArtifact({
     if (stand && (standFile || (standServer && standRef))) {
       if (standFile) targetFileDbPath = resolve(standFile);
     } else {
+      if (normAction === 'check_config' || normAction === 'compile_cf') {
+        throw new Error(`${normAction} requires a configured target infobase (stand); ephemeral temp infobase is not supported.`);
+      }
       tempDir = await mkdtemp(join(tmpdir(), 'onec-temp-ib-'));
       tempIbDir = join(tempDir, 'ib');
       targetFileDbPath = tempIbDir;
@@ -712,6 +716,9 @@ export async function build1cExternalArtifact({
     } else if ((normAction === 'dump_epf' || normAction === 'dump_erf') && absOut) {
       await mkdir(absOut, { recursive: true });
     }
+
+    const isCompileOut = normAction === 'compile_epf' || normAction === 'compile_erf' || normAction === 'compile_cf' || normAction === 'compile_cfe';
+    const outBefore = (isCompileOut && absOut) ? snapshotBuildOutput(absOut) : null;
 
     let ibcmdFallback = false;
     const ibcmdLogParts = [];
@@ -755,9 +762,9 @@ export async function build1cExternalArtifact({
             break;
           }
         }
-        const isCompileOut = normAction === 'compile_epf' || normAction === 'compile_erf' || normAction === 'compile_cf' || normAction === 'compile_cfe';
+        const outCheck = (!ibFailed && isCompileOut && absOut) ? inspectBuildOutput(absOut, outBefore) : { ok: true, sizeBytes: null };
         const outputSizeBytes = (isCompileOut && absOut && existsSync(absOut)) ? statSync(absOut).size : null;
-        const missingOrEmptyOutput = !ibFailed && isCompileOut && Boolean(absOut) && (!outputSizeBytes || outputSizeBytes <= 0);
+        const missingOrEmptyOutput = !ibFailed && isCompileOut && Boolean(absOut) && !outCheck.ok;
 
         if (!ibFailed && !missingOrEmptyOutput) {
           const logText = ibcmdLogParts.join('\n').trim();
@@ -783,6 +790,10 @@ export async function build1cExternalArtifact({
         const allowFallback = enginePref === 'auto' && has1cv8;
         if (allowFallback) {
           ibcmdFallback = true;
+          // Clean up any partial file created by a failed ibcmd run when no prior output existed.
+          if (isCompileOut && absOut && !outBefore && existsSync(absOut)) {
+            await rm(absOut, { force: true }).catch(() => {});
+          }
         } else {
           const logText = ibcmdLogParts.join('\n').trim();
           const problems = normAction === 'check_config' ? parse1cCheckConfigProblems(logText) : [];
@@ -793,7 +804,7 @@ export async function build1cExternalArtifact({
             action,
             outputPath: absOut,
             ...(outputSizeBytes !== null ? { outputSizeBytes } : {}),
-            ...(missingOrEmptyOutput ? { error: `ibcmd завершился с кодом 0, но итоговый файл не создан или пуст: ${absOut}` } : {}),
+            ...(missingOrEmptyOutput ? { error: `ibcmd завершился с кодом 0, но ${outCheck.error}` } : {}),
             usedTempIb: Boolean(tempIbDir),
             log: logText,
             problems,
@@ -802,6 +813,8 @@ export async function build1cExternalArtifact({
       }
     }
 
+    // Snapshot immediately before Designer starts so partial leftover output from failed ibcmd cannot pass.
+    const designerOutBefore = (isCompileOut && absOut) ? snapshotBuildOutput(absOut) : null;
     const args = ['DESIGNER'];
     if (targetFileDbPath) {
       args.push('/F', targetFileDbPath);
@@ -866,10 +879,10 @@ export async function build1cExternalArtifact({
     const problems = normAction === 'check_config' ? parse1cCheckConfigProblems(logText) : [];
     const checkErrors = problems.filter((p) => String(p?.severity || '').toLowerCase() === 'error').length;
     const checkWarnings = problems.filter((p) => String(p?.severity || '').toLowerCase() === 'warning').length;
-    const isCompileOut = normAction === 'compile_epf' || normAction === 'compile_erf' || normAction === 'compile_cf' || normAction === 'compile_cfe';
+    const designerOutCheck = (exitCode === 0 && isCompileOut && absOut) ? inspectBuildOutput(absOut, designerOutBefore) : { ok: true, sizeBytes: null };
     const outputSizeBytes = (isCompileOut && absOut && existsSync(absOut)) ? statSync(absOut).size : null;
     const ok = exitCode === 0
-      && (!isCompileOut || !absOut || (outputSizeBytes !== null && outputSizeBytes > 0))
+      && (!isCompileOut || !absOut || designerOutCheck.ok)
       && (normAction !== 'check_config' || checkErrors === 0);
     return {
       ok,
@@ -884,6 +897,8 @@ export async function build1cExternalArtifact({
       problems,
       ...(normAction === 'check_config' ? { errorsCount: checkErrors, warningsCount: checkWarnings } : {}),
       ...(!ok && normAction === 'check_config' && checkErrors > 0 ? { error: `Проверка конфигурации (1cv8) обнаружила ошибок: ${checkErrors}.` } : {}),
+      ...(!ok && exitCode === 0 && isCompileOut && absOut && !designerOutCheck.ok ? { error: `1cv8 завершился с кодом 0, но ${designerOutCheck.error}` } : {}),
+      ...(!ok && exitCode === 0 && isCompileOut && absOut && !designerOutCheck.ok ? { error: `1cv8.exe завершился с кодом 0, но ${designerOutCheck.error}` } : {}),
     };
   } finally {
     if (paramFile) await rm(paramFile, { force: true }).catch(() => {});
@@ -899,6 +914,7 @@ export async function build1cExternalArtifact({
         ? { kind: 'file', filePath: resolve(standFileCheck) }
         : { kind: 'server', server: standServerCheck, ref: standRefCheck },
       runBuildCore,
+      { op: `onec_build_artifact (${normAction})` },
     );
   }
   return runBuildCore();

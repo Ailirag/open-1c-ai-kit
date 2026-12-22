@@ -203,12 +203,12 @@ export function classify1cOperationError(rawText) {
       hint: 'Инкрементальная выгрузка/загрузка невозможна для текущего состояния каталога XML. Проверьте ConfigDumpInfo.xml и выполните полную выгрузку в отдельный чистый каталог.',
     };
   }
-  if (/SELECT\s+.*ExtensionsInfo|permission was denied|недостаточно прав\s+для\s+выполнения|access\s+denied.*sql|0x80070005/i.test(text)) {
+  if (/SELECT\s+.*ExtensionsInfo|permission was denied|недостаточно прав\s+для\s+выполнения|access\s+denied.*sql|0x80070005|login failed for user|cannot open database|ошибка входа пользователя/i.test(text)) {
     return {
       code: 'SQL_PERMISSION_DENIED',
       stopFurtherWrites: false,
       firstLine,
-      hint: 'Недостаточно прав на уровне СУБД или файловой системы (проверьте права учётной записи в СУБД / ACL каталога).',
+      hint: 'Недостаточно прав на уровне СУБД или файловой системы, либо СУБД отклонила учётную запись (проверьте права учётной записи в СУБД и ACL каталога).',
     };
   }
   if (/Ошибка в параметрах командной строки|Ошибка разбора параметра|invalid command.?line|unknown option|неверн(?:ый|ые)\s+параметр/i.test(text)) {

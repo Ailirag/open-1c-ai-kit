@@ -923,7 +923,10 @@ export async function runVanessaTests({
   };
 
   if (installVanessaExtension) {
-    return withInfobaseWriteLock(stand, executeBody, deps.lockRoot ? { lockRoot: deps.lockRoot } : {});
+    return withInfobaseWriteLock(stand, executeBody, {
+      ...(deps.lockRoot ? { lockRoot: deps.lockRoot } : {}),
+      op: 'onec_run_vanessa (VAExtension)',
+    });
   }
   return executeBody();
 }

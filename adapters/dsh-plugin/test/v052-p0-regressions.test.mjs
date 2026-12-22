@@ -215,7 +215,7 @@ test('P0-03/05/08: native-job contract, lossless JSON, document-reader no undefi
   assert.equal(started, true);
   assert.deepEqual(specRef.toolCall, { callId: 'tc-1', rootCallId: 'tc-1' });
   const res = await handleRef.done;
-  assert.deepEqual(res, { status: 'completed', exitCode: 1, result: 'Ошибка: failed' });
+  assert.deepEqual(res, { status: 'completed', exitCode: 1, detail: 'Ошибка: failed', result: 'Ошибка: failed' });
 
   // 3. toLosslessJsonValue handles circular, undefined, NaN, Infinity, BigInt, Date, Map, Set
   const circ = { a: 1, drop: undefined, nan: NaN, inf: Infinity, big: 99n, dt: new Date('2026-01-01T00:00:00Z') };

@@ -36,6 +36,7 @@ import {
   sanitizeCrTextArg,
 } from './cr-repo-manager.js';
 import { lockFileToCurrentUser, writeLockedFile } from './file-acl.js';
+import { expandFormBundleRelPaths, isServiceDumpFile } from './git-build-manager.js';
 import { resolvePreferredIbcmd } from './platform-tools.js';
 
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
@@ -1003,6 +1004,9 @@ export function routeWorkspaceFilesByBinding(files = [], crConn = {}, absWorkspa
       unroutedFiles.push(relPath);
       continue;
     }
+    if (isServiceDumpFile(bindingRelPath) || isServiceDumpFile(relPath)) {
+      continue;
+    }
 
     if (!groupsMap.has(matchedBinding.id)) {
       const sub = String(matchedBinding.subdir || '').trim().replace(/^[/\\]+|[/\\]+$/g, '').replace(/\\/g, '/');
@@ -1025,6 +1029,45 @@ export function routeWorkspaceFilesByBinding(files = [], crConn = {}, absWorkspa
     .filter(Boolean);
 
   return { groups, unroutedFiles };
+}
+
+/**
+ * Expands a binding group with complete form companion files (`<Form>.xml`, `Ext/Form.xml`, `Ext/Form/Module.bsl`, etc.)
+ * so partial 1C XML delivery never zeroes out a form module. Uses normalized slash/case-safe dedup and prefix matching.
+ */
+export function expandBindingGroupForms(grp) {
+  if (!grp || !Array.isArray(grp.bindingRelativeFiles) || !grp.targetDir) return grp;
+  const keepIdx = [];
+  for (let i = 0; i < grp.bindingRelativeFiles.length; i += 1) {
+    if (!isServiceDumpFile(grp.bindingRelativeFiles[i])) keepIdx.push(i);
+  }
+  const cleanBindingRel = keepIdx.map((i) => grp.bindingRelativeFiles[i]);
+  const cleanWsFiles = Array.isArray(grp.files) && grp.files.length === grp.bindingRelativeFiles.length
+    ? keepIdx.map((i) => grp.files[i])
+    : (grp.files || []).filter((f) => !isServiceDumpFile(f));
+  const normKey = (p) => {
+    const s = String(p || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    return process.platform === 'win32' ? s.toLowerCase() : s;
+  };
+  const known = new Set(cleanBindingRel.map(normKey));
+  const added = expandFormBundleRelPaths(cleanBindingRel, [grp.targetDir])
+    .filter((rel) => !isServiceDumpFile(rel) && !known.has(normKey(rel)));
+  if (added.length === 0) {
+    if (cleanBindingRel.length === grp.bindingRelativeFiles.length) return grp;
+    return { ...grp, bindingRelativeFiles: cleanBindingRel, files: cleanWsFiles };
+  }
+  const firstNorm = String(cleanBindingRel[0] || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const firstWsNorm = String((cleanWsFiles && cleanWsFiles[0]) || firstNorm).replace(/\\/g, '/').replace(/^\/+/, '');
+  const endsMatch = process.platform === 'win32'
+    ? firstWsNorm.toLowerCase().endsWith(firstNorm.toLowerCase())
+    : firstWsNorm.endsWith(firstNorm);
+  const wsPrefix = firstNorm && endsMatch ? firstWsNorm.slice(0, firstWsNorm.length - firstNorm.length) : '';
+  return {
+    ...grp,
+    bindingRelativeFiles: [...cleanBindingRel, ...added],
+    files: [...cleanWsFiles, ...added.map((rel) => `${wsPrefix}${rel}`)],
+    formCompanionFiles: added,
+  };
 }
 
 /**
@@ -1143,7 +1186,7 @@ async function collectWorkspaceChangedFiles(workspaceDir, baseBranch = 'main', {
   }
   return normalizeRelativeXmlFiles([...files]).filter((f) => {
     const low = f.toLowerCase();
-    return !low.startsWith('.git/') && !IGNORED_SYNC_FILES.has(low);
+    return !low.startsWith('.git/') && !IGNORED_SYNC_FILES.has(low) && !isServiceDumpFile(f);
   });
 }
 
@@ -3013,7 +3056,10 @@ export async function executeCrSandboxSync({
       }
     } else {
       const routed = routeWorkspaceFilesByBinding(changedFiles, crConn, absWorkspace);
-      applyGroups = routed.groups;
+      // Expand complete form bundles so partial Designer/ibcmd XML delivery never clears form modules.
+      applyGroups = routed.groups
+        .map((grp) => expandBindingGroupForms(grp))
+        .filter((grp) => Array.isArray(grp?.bindingRelativeFiles) && grp.bindingRelativeFiles.length > 0);
       if (applyGroups.length === 0) {
         return {
           ok: false,

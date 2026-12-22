@@ -131,7 +131,20 @@ export async function atomicWriteJson(filePath, data, indent = 2) {
   const tmp = `${target}.tmp-${process.pid}-${Date.now()}-${suffix}`;
   try {
     await writeFile(tmp, JSON.stringify(data, null, indent) + '\n', 'utf8');
-    await rename(tmp, target);
+    const maxAttempts = process.platform === 'win32' ? 6 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        await rename(tmp, target);
+        return;
+      } catch (err) {
+        const code = err?.code;
+        if (attempt < maxAttempts && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+          await new Promise((r) => setTimeout(r, 15 * attempt));
+          continue;
+        }
+        throw err;
+      }
+    }
   } catch (err) {
     await unlink(tmp).catch(() => {});
     throw err;
